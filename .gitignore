@@ -1,0 +1,67 @@
+
+# ==============================
+# Python
+# ==============================
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# ==============================
+# Virtual environments
+# ==============================
+.venv/
+venv/
+env/
+
+# ==============================
+# IDE and operating system
+# ==============================
+.vscode/
+.idea/
+.DS_Store
+.AppleDouble
+
+# ==============================
+# QM9 and other datasets
+# ==============================
+/data/
+
+# ==============================
+# Model checkpoints and weights
+# ==============================
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# ==============================
+# Training outputs and logs
+# ==============================
+outputs/
+logs/
+lightning_logs/
+wandb/
+mlruns/
+tensorboard/
+
+# ==============================
+# Jupyter
+# ==============================
+.ipynb_checkpoints/
+
+# ==============================
+# Local environment and secrets
+# ==============================
+.env
+.env.*
+!.env.example
+
+# ==============================
+# MarkDowns
+# ==============================
+/md/MODEL_INTERFACE_SPEC.md
+/md/NEXT_STEPS_FOR_MODEL_IMPLEMENTATION.md
