@@ -1,0 +1,378 @@
+{
+  "description": "Preprocessing summary for the first molecule in each QM9 split.",
+  "sample_index": 0,
+  "splits": {
+    "train": {
+      "molecule_count": 96663,
+      "source_file": "/Users/alessandrobettoni/Downloads/AZ/RMSW-molecular-generation/data/qm9/smol/train.smol",
+      "sample": {
+        "molecule_id": "[H]C([H])([H])[H]",
+        "atom_count": 5,
+        "bond_count": 4,
+        "atoms": [
+          {
+            "index": 0,
+            "element": "C",
+            "atomic_number": 6,
+            "formal_charge": 0,
+            "atom_class": 1,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              -0.0127,
+              1.0858,
+              0.008
+            ],
+            "processed_coordinates": [
+              -1.2e-05,
+              0.0,
+              -1.2e-05
+            ]
+          },
+          {
+            "index": 1,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              0.0022,
+              -0.006,
+              0.002
+            ],
+            "processed_coordinates": [
+              0.008635,
+              -0.633552,
+              -0.003493
+            ]
+          },
+          {
+            "index": 2,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              1.0117,
+              1.4638,
+              0.0003
+            ],
+            "processed_coordinates": [
+              0.594429,
+              0.219347,
+              -0.00448
+            ]
+          },
+          {
+            "index": 3,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              -0.5408,
+              1.4475,
+              -0.8766
+            ],
+            "processed_coordinates": [
+              -0.306459,
+              0.209888,
+              -0.513329
+            ]
+          },
+          {
+            "index": 4,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              -0.5238,
+              1.4379,
+              0.9064
+            ],
+            "processed_coordinates": [
+              -0.296594,
+              0.204317,
+              0.521314
+            ]
+          }
+        ],
+        "bonds": [
+          {
+            "atoms": [
+              0,
+              1
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          },
+          {
+            "atoms": [
+              0,
+              2
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          },
+          {
+            "atoms": [
+              0,
+              3
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          },
+          {
+            "atoms": [
+              0,
+              4
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          }
+        ],
+        "coordinate_preprocessing": {
+          "center_angstroms": [
+            -0.01268,
+            1.0858,
+            0.00802
+          ],
+          "scale": 1.7233,
+          "mean_after_preprocessing": [
+            -0.0,
+            0.0,
+            0.0
+          ],
+          "minimum": -0.633552,
+          "maximum": 0.594429
+        }
+      }
+    },
+    "val": {
+      "molecule_count": 19835,
+      "source_file": "/Users/alessandrobettoni/Downloads/AZ/RMSW-molecular-generation/data/qm9/smol/val.smol",
+      "sample": {
+        "molecule_id": "[H]C([H])=O",
+        "atom_count": 4,
+        "bond_count": 3,
+        "atoms": [
+          {
+            "index": 0,
+            "element": "C",
+            "atomic_number": 6,
+            "formal_charge": 0,
+            "atom_class": 1,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              -0.014,
+              1.1802,
+              0.0078
+            ],
+            "processed_coordinates": [
+              -2.9e-05,
+              0.000987,
+              -0.0
+            ]
+          },
+          {
+            "index": 1,
+            "element": "O",
+            "atomic_number": 8,
+            "formal_charge": 0,
+            "atom_class": 3,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              0.0023,
+              -0.0197,
+              0.0022
+            ],
+            "processed_coordinates": [
+              0.00943,
+              -0.695294,
+              -0.00325
+            ]
+          },
+          {
+            "index": 2,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              0.915,
+              1.7895,
+              0.004
+            ],
+            "processed_coordinates": [
+              0.539053,
+              0.354552,
+              -0.002205
+            ]
+          },
+          {
+            "index": 3,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              -0.9591,
+              1.764,
+              0.0172
+            ],
+            "processed_coordinates": [
+              -0.548454,
+              0.339755,
+              0.005455
+            ]
+          }
+        ],
+        "bonds": [
+          {
+            "atoms": [
+              0,
+              1
+            ],
+            "type": "DOUBLE",
+            "type_id": 2
+          },
+          {
+            "atoms": [
+              0,
+              2
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          },
+          {
+            "atoms": [
+              0,
+              3
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          }
+        ],
+        "coordinate_preprocessing": {
+          "center_angstroms": [
+            -0.01395,
+            1.1785,
+            0.0078
+          ],
+          "scale": 1.7233,
+          "mean_after_preprocessing": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "minimum": -0.695294,
+          "maximum": 0.539053
+        }
+      }
+    },
+    "test": {
+      "molecule_count": 12930,
+      "source_file": "/Users/alessandrobettoni/Downloads/AZ/RMSW-molecular-generation/data/qm9/smol/test.smol",
+      "sample": {
+        "molecule_id": "[H]O[H]",
+        "atom_count": 3,
+        "bond_count": 2,
+        "atoms": [
+          {
+            "index": 0,
+            "element": "O",
+            "atomic_number": 8,
+            "formal_charge": 0,
+            "atom_class": 3,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              -0.0344,
+              0.9775,
+              0.0076
+            ],
+            "processed_coordinates": [
+              -0.194472,
+              0.122556,
+              0.002515
+            ]
+          },
+          {
+            "index": 1,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              0.0648,
+              0.0206,
+              0.0015
+            ],
+            "processed_coordinates": [
+              -0.136908,
+              -0.432716,
+              -0.001025
+            ]
+          },
+          {
+            "index": 2,
+            "element": "H",
+            "atomic_number": 1,
+            "formal_charge": 0,
+            "atom_class": 0,
+            "charge_class": 1,
+            "coordinates_angstroms": [
+              0.8718,
+              1.3008,
+              0.0007
+            ],
+            "processed_coordinates": [
+              0.33138,
+              0.310161,
+              -0.001489
+            ]
+          }
+        ],
+        "bonds": [
+          {
+            "atoms": [
+              0,
+              1
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          },
+          {
+            "atoms": [
+              0,
+              2
+            ],
+            "type": "SINGLE",
+            "type_id": 1
+          }
+        ],
+        "coordinate_preprocessing": {
+          "center_angstroms": [
+            0.300733,
+            0.7663,
+            0.003267
+          ],
+          "scale": 1.7233,
+          "mean_after_preprocessing": [
+            0.0,
+            -0.0,
+            -0.0
+          ],
+          "minimum": -0.432716,
+          "maximum": 0.33138
+        }
+      }
+    }
+  }
+}

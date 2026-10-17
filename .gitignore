@@ -27,7 +27,7 @@ env/
 # ==============================
 # QM9 and other datasets
 # ==============================
-/data/
+/data/qm9/smol/
 
 # ==============================
 # Model checkpoints and weights
