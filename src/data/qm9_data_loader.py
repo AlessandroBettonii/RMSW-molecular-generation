@@ -47,11 +47,12 @@ class RawMolecule:
 class Qm9Split(Dataset[RawMolecule]):
     """Indexable raw molecule dataset backed by one ``.smol`` split."""
 
-    def __init__(self, split: str, smol_batch: Sequence[object]):
+    def __init__(self, split: str, smol_batch: Sequence[object], source_path: Path):
         if split not in QM9_SPLITS:
             raise ValueError(f"Unknown QM9 split {split!r}; expected one of {', '.join(QM9_SPLITS)}")
         self.split = split
         self._smol_batch = smol_batch
+        self.source_path = source_path
 
     def __len__(self) -> int:
         return len(self._smol_batch)
@@ -79,7 +80,7 @@ def load_qm9_split(split: str, data_dir: Path = DEFAULT_QM9_DATA_DIR) -> Qm9Spli
     if not path.is_file():
         raise FileNotFoundError(f"QM9 {split!r} split file is missing: {path}")
     
-    return Qm9Split(split, _load_smol_records(path))
+    return Qm9Split(split, _load_smol_records(path), path)
 
 
 '''

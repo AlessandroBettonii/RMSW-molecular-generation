@@ -11,7 +11,7 @@ from typing import Optional
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
-from qm9_data_loader import RawMolecule
+from .qm9_data_loader import RawMolecule
 
 
 # --------------------------------------------
@@ -23,9 +23,11 @@ COORD_SCALE = 1.723299503326416
 
 # QM9 atomic numbers and charges
 ATOM_NUMBERS = (1, 6, 7, 8, 9)  # H, C, N, O, F
-# atomic number mapping to classes (from 0 to 4)
+# atomic number mapping to classes -> 0:H - 1:C - 2:N - 3:O - 4:F
 ATOM_TO_CLASS = {atomic_number: idx for idx, atomic_number in enumerate(ATOM_NUMBERS)}
-CHARGE_VALUES = (-1, 0, 1)
+
+# 0:-1 - 1:0 - 2:+1 
+CHARGE_VALUES = (-1, 0, 1) 
 CHARGE_TO_CLASS = {charge: idx for idx, charge in enumerate(CHARGE_VALUES)}
 
 # Sparse .smol bond IDs use 1..4; dense project tensors use 0 for no bond.
