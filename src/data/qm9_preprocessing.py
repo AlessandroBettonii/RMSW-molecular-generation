@@ -11,7 +11,8 @@ from typing import Optional
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
-from .qm9_data_loader import RawMolecule
+
+from qm9_data_loader import RawMolecule
 
 
 # --------------------------------------------
@@ -82,9 +83,9 @@ class PreparedMolecule:
     
 
 
-# --------------------------------------------
+# -----------------------------------------------------
 # Interface 2 (after DataLoader and before Batcher)
-# --------------------------------------------
+# -----------------------------------------------------
 
 # Convert one RawMolecule to a PreparedMolecule, applying coordinate preprocessing, atom and charge encoding, and bond densification.
 def preprocess_molecule(molecule: RawMolecule, *, training: bool = False, rng: Optional[np.random.Generator] = None) -> PreparedMolecule:

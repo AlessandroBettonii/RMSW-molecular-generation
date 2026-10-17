@@ -67,7 +67,7 @@ class Qm9Split(Dataset[RawMolecule]):
 
 
 # --------------------------------------------
-# Interface 1 (before Data Loader)
+# Interface 1 (before Preprocessing)
 # --------------------------------------------
 
 def load_qm9_split(split: str, data_dir: Path = DEFAULT_QM9_DATA_DIR) -> Qm9Split:
