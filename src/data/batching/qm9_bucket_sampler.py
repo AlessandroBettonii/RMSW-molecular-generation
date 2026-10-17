@@ -23,27 +23,17 @@ class BucketBatchSampler(Sampler[list[int]]):
 
     def __init__(
         self,
-        molecules: Sequence[PreparedMolecule],
-        batch_size: int,
-        bucket_sizes: Sequence[int] = DEFAULT_BUCKET_SIZES,
+        molecules: list[PreparedMolecule],
+        batch_size: int, 
+        bucket_sizes: list[int] = DEFAULT_BUCKET_SIZES,
         *,
         shuffle: bool = True,
-        drop_last: bool = False,
+        drop_last: bool = False, # Whether to discard incomplete batches
         seed: Optional[int] = None,
         generator: Optional[torch.Generator] = None,
-    ) -> None:
-        if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
+    ):
+        if not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
-        try:
-            bucket_sizes = tuple(bucket_sizes)
-        except TypeError as exc:
-            raise ValueError("bucket_sizes must be a non-empty sequence of positive integers") from exc
-        if not bucket_sizes:
-            raise ValueError("bucket_sizes must be non-empty")
-        if any(not isinstance(size, int) or isinstance(size, bool) or size <= 0 for size in bucket_sizes):
-            raise ValueError("bucket_sizes must contain only positive integers")
-        if any(left >= right for left, right in zip(bucket_sizes, bucket_sizes[1:])):
-            raise ValueError("bucket_sizes must be strictly increasing")
         if not isinstance(shuffle, bool):
             raise ValueError(f"shuffle must be a bool, got {type(shuffle).__name__}")
         if not isinstance(drop_last, bool):
@@ -55,47 +45,43 @@ class BucketBatchSampler(Sampler[list[int]]):
         if seed is not None and generator is not None:
             raise ValueError("provide either seed or generator, not both")
 
+
         self.batch_size = batch_size
         self.bucket_sizes = tuple(bucket_sizes)
         self.shuffle = shuffle
         self.drop_last = drop_last
         self.seed = seed
         self.generator = generator
+        # if seed is provided
         self.epoch = 0
 
         buckets: list[list[int]] = [[] for _ in self.bucket_sizes]
         for index, molecule in enumerate(molecules):
             atom_count = getattr(molecule, "atom_count", None)
-            if not isinstance(atom_count, int) or isinstance(atom_count, bool) or atom_count <= 0:
-                raise ValueError(
-                    f"molecule {index} atom_count must be a positive integer, got {atom_count!r}"
-                )
-            try:
-                bucket_index = next(
-                    bucket_index
-                    for bucket_index, limit in enumerate(self.bucket_sizes)
-                    if atom_count <= limit
-                )
-            except StopIteration as exc:
-                raise ValueError(
-                    f"molecule {index} has {atom_count} atoms, exceeding the largest "
-                    f"bucket size ({self.bucket_sizes[-1]})"
-                ) from exc
+            bucket_index = next(
+                bucket_index
+                for bucket_index, limit in enumerate(self.bucket_sizes)
+                if atom_count <= limit
+            )
             buckets[bucket_index].append(index)
         self._buckets = tuple(tuple(indices) for indices in buckets)
+
 
     def set_epoch(self, epoch: int) -> None:
         """Set the epoch used to derive a deterministic shuffle from ``seed``."""
         if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
             raise ValueError(f"epoch must be a non-negative integer, got {epoch!r}")
         self.epoch = epoch
+        
 
+    # generate the batches 
     def __iter__(self) -> Iterator[list[int]]:
         generator = self.generator
         if self.seed is not None:
             generator = torch.Generator()
             generator.manual_seed(self.seed + self.epoch)
 
+        # process each bucket independently, shuffling the indices within each bucket
         batches: list[list[int]] = []
         for bucket in self._buckets:
             indices = list(bucket)
@@ -113,6 +99,7 @@ class BucketBatchSampler(Sampler[list[int]]):
             order = torch.randperm(len(batches), generator=generator).tolist()
             batches = [batches[position] for position in order]
         yield from batches
+
 
     def __len__(self) -> int:
         counts = (len(bucket) for bucket in self._buckets)
