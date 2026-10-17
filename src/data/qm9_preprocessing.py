@@ -81,7 +81,7 @@ class PreparedMolecule:
 
 
 # --------------------------------------------
-# Interface between DataLoader and Batcher
+# Interface 2 (after DataLoader and before Batcher)
 # --------------------------------------------
 
 # Convert one RawMolecule to a PreparedMolecule, applying coordinate preprocessing, atom and charge encoding, and bond densification.
@@ -113,11 +113,11 @@ def preprocess_molecule(molecule: RawMolecule, *, training: bool = False, rng: O
     coords, coord_transform = preprocess_coordinates(molecule.coords, training=training, rng=rng)
     
     # 2. Encode atomic numbers and formal charges as categorical class IDs.
-    atom_types = encode_atoms(molecule.atomics)
+    atom_types = encode_atoms(molecule.atomic_numbers)
     charges = encode_charges(molecule.charges)
     
     # 3. Determine and validate the number of atoms.
-    n_atoms = int(molecule.seq_length)
+    n_atoms = int(molecule.coords.shape[0])
     if atom_types.numel() != n_atoms or charges.numel() != n_atoms or coords.shape[0] != n_atoms:
         raise ValueError("coordinates, atom types, and charges must have the same atom count")
     
