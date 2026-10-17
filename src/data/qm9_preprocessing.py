@@ -1,5 +1,4 @@
-"""QM9 preprocessing and batching contract.
-
+"""QM9 preprocessing contract implementation.
 Coordinates are assumed to be stored in angstroms.
 The source ``.smol`` objects are never mutated; preprocessing returns new tensors.
 """
@@ -43,23 +42,40 @@ N_BOND_CLASSES = len(BOND_NAMES)
 # (frozen=True) makes the instance immmutable, but allows modifications of mutable attributes like torch.Tensor.
 @dataclass(frozen=True)
 class CoordinateTransform:
-    """Per-molecule metadata needed to invert centering, rotation and scale."""
-
+    """Store the metadata required to invert a molecule's coordinate transformation.
+    Attributes:
+        center: Original arithmetic mean of the molecule's coordinates, with
+            shape [3], expressed in angstroms.
+        rotation_matrix: Rotation matrix applied during preprocessing, with
+            shape [3, 3]. The identity matrix represents no rotation.
+        scale: Fixed coordinate scale factor used during normalization.
+    """
     center: torch.Tensor
     rotation_matrix: torch.Tensor
     scale: float = COORD_SCALE
-    units: str = "angstrom"
 
 
 @dataclass(frozen=True)
 class PreparedMolecule:
+    """Represent a molecule after coordinate and categorical preprocessing.
+    Attributes:
+        coords: Centered, scaled coordinates, optionally rotated, with shape [N, 3].
+        atom_types: Atomic-number class IDs, with shape [N].
+        charges: Formal-charge class IDs, with shape [N].
+        bonds: Dense symmetric bond-class matrix, with shape [N, N].
+        atom_mask: Boolean mask with shape [N]; all entries are True because
+            this representation contains no padding.
+        atom_count: Number of atoms in the molecule.
+        coordinate_transform: Metadata required to invert the coordinate
+            preprocessing.
+    """
     coords: torch.Tensor
     atom_types: torch.Tensor
     charges: torch.Tensor
     bonds: torch.Tensor
     atom_mask: torch.Tensor
     atom_count: int
-    molecule_id: Optional[str]
+    # molecule_id: Optional[str]
     coordinate_transform: CoordinateTransform
     
 
@@ -70,6 +86,29 @@ class PreparedMolecule:
 
 # Convert one RawMolecule to a PreparedMolecule, applying coordinate preprocessing, atom and charge encoding, and bond densification.
 def preprocess_molecule(molecule: RawMolecule, *, training: bool = False, rng: Optional[np.random.Generator] = None) -> PreparedMolecule:
+    """Convert a raw molecule into the standardized prepared representation.
+    Applies coordinate centering and scaling, optional random rotation, atom
+    and formal-charge encoding, and conversion of sparse bonds into a dense
+    bond-class matrix. The input molecule is not mutated.
+
+    Args:
+        molecule: Raw molecule containing coordinates, atomic numbers,
+            formal charges, and sparse bond information.
+        training: Whether to apply random rotational augmentation.
+        rng: NumPy random generator used for rotational augmentation. Required
+            when ``training`` is True.
+
+    Returns:
+        A PreparedMolecule containing transformed coordinates, encoded atom
+        types and charges, dense bond classes, an atom mask, the atom count,
+        and coordinate-transform metadata.
+
+    Raises:
+        ValueError: If the coordinate, atom-type, and charge counts disagree,
+            if training augmentation is requested without an RNG, or if bond
+            densification detects invalid input according to its checks.
+    """
+
     # 1. Preprocess coordinates: center, scale, and optionally rotate.
     coords, coord_transform = preprocess_coordinates(molecule.coords, training=training, rng=rng)
     
@@ -94,7 +133,7 @@ def preprocess_molecule(molecule: RawMolecule, *, training: bool = False, rng: O
         bonds=bonds,
         atom_mask=torch.ones(n_atoms, dtype=torch.bool),
         atom_count=n_atoms,
-        molecule_id=molecule.str_id,
+        # molecule_id=molecule.str_id,
         coordinate_transform=coord_transform,
     )
 
@@ -105,15 +144,35 @@ def preprocess_molecule(molecule: RawMolecule, *, training: bool = False, rng: O
 # Support Functions
 # --------------------------------------------
 
-# Input validation and conversion to 1D long tensor
 def _as_long_1d(values: torch.Tensor) -> torch.Tensor:
+    """Convert input values to a one-dimensional integer tensor.
+    Args:
+        values: Tensor expected to have shape [N].
+
+    Returns:
+        A torch.long tensor with shape [N].
+
+    Raises:
+        ValueError: If the converted tensor is not one-dimensional.
+    """
+    
     tensor = torch.as_tensor(values, dtype=torch.long)
     if tensor.ndim != 1:
         raise ValueError(f"Must have shape [N], got {tuple(tensor.shape)}")
     return tensor
 
-# Encode atomic numbers to ATOM_TO_CLASS
+
 def encode_atoms(atomic_numbers: torch.Tensor) -> torch.Tensor:
+    """Encode atomic numbers as consecutive categorical class IDs.
+    Uses ``ATOM_TO_CLASS`` to map each supported atomic number to its
+    corresponding zero-based class index.
+
+    Args:
+        atomic_numbers: Atomic numbers with shape [N].
+
+    Returns:
+        A torch.long tensor of class IDs with shape [N].
+    """
     values = _as_long_1d(atomic_numbers)
     # check if all atoms are in the known set
     # unknown = sorted(set(values.tolist()) - set(ATOM_TO_CLASS))
@@ -130,8 +189,19 @@ def decode_atoms(atom_classes: torch.Tensor) -> torch.Tensor:
     return torch.tensor([ATOM_NUMBERS[int(value)] for value in values], dtype=torch.long)
 '''
 
-# Encode charges to CHARGE_TO_CLASS
+
 def encode_charges(charges: torch.Tensor) -> torch.Tensor:
+    """Encode formal charges as consecutive categorical class IDs.
+    Uses ``CHARGE_TO_CLASS`` to map each supported formal charge to its
+    corresponding zero-based class index.
+
+    Args:
+        charges: Formal charges with shape [N].
+
+    Returns:
+        A torch.long tensor of charge class IDs with shape [N].
+    """
+    
     values = _as_long_1d(charges)
     # check if all charges are in the known set
     # unknown = sorted(set(values.tolist()) - set(CHARGE_TO_CLASS))
@@ -148,13 +218,31 @@ def decode_charges(charge_classes: torch.Tensor) -> torch.Tensor:
     return torch.tensor([CHARGE_VALUES[int(value)] for value in values], dtype=torch.long)
 '''
 
-# Convert the sparse bonds representation into a dense one (if needed by the models)
-# Create dense symmetric [N,N] classes from sparse .smol edges.
-# Class 0 is NO_BOND, classes 1..4 retain SemlaFlow's verified bond IDs. The diagonal remains NO_BOND; project pair masks exclude it from losses.
-def dense_bond_classes(bond_indices: torch.Tensor, bond_types: torch.Tensor, n_atoms: int) -> torch.Tensor:
 
+def dense_bond_classes(bond_indices: torch.Tensor, bond_types: torch.Tensor, n_atoms: int) -> torch.Tensor:
+    """Convert sparse bond edges into a dense symmetric bond-class matrix.
+    Initializes all atom pairs as ``NO_BOND`` and assigns each supplied bond
+    type to both directions of its corresponding atom pair. The diagonal
+    remains ``NO_BOND`` unless the input contains a self-edge.
+
+    Args:
+        bond_indices: Sparse bond endpoints with shape [M, 2], where each row
+            contains the source and destination atom indices.
+        bond_types: Bond-class IDs with shape [M]. IDs 1 through 4 represent
+            single, double, triple, and aromatic bonds, respectively.
+        n_atoms: Number of atoms in the molecule; must be positive.
+
+    Returns:
+        A torch.long tensor with shape [N, N], symmetric for valid non-self
+        edges, using ``NO_BOND`` for unspecified pairs.
+    
+    Raises:
+        ValueError: If the endpoint tensor has an invalid shape, the number
+            of edges differs from the number of bond types, ``n_atoms`` is
+            less than one, or a duplicate undirected edge is found.
+    """
     indices = torch.as_tensor(bond_indices, dtype=torch.long)
-    types = _as_long_1d(bond_types, "bond_types")
+    types = _as_long_1d(bond_types)
     
     if indices.ndim != 2 or tuple(indices.shape[1:]) != (2,):
         raise ValueError(f"bond_indices must have shape [M,2], got {tuple(indices.shape)}")
@@ -184,12 +272,30 @@ def dense_bond_classes(bond_indices: torch.Tensor, bond_types: torch.Tensor, n_a
 
 
 
-# Preprocess a single molecule, by applying:
-# 1) Arithmetic Centering;
-# 2) Scaling, using the fixed COORD_SCALE factor;
-# 3) Random Rotation (training only), using SciPy's uniform SO(3) sampler. Done iff training=True and rng is not None
-# Returning a CoordinateTrasform object that records the information needed to reverse the transformation.
+
 def preprocess_coordinates(coords: torch.Tensor, *, training: bool, rng: Optional[np.random.Generator] = None) -> tuple[torch.Tensor, CoordinateTransform]:
+    """Center, scale, and optionally rotate molecular coordinates.
+    Computes the arithmetic mean of the coordinates, subtracts it from every
+    atom position, and divides the centered coordinates by ``COORD_SCALE``.
+    When training is enabled, applies a random three-dimensional rotation
+    sampled by SciPy and records the transformation metadata.
+
+    Args:
+        coords: Molecular coordinates in angstroms, with expected shape
+            [N, 3].
+        training: Whether to apply random rotational augmentation.
+        rng: NumPy random generator used to sample the rotation. Required
+            when ``training`` is True.
+
+    Returns:
+        A tuple containing:
+        - The transformed coordinates with shape [N, 3].
+        - A CoordinateTransform storing the original center, applied rotation
+        matrix, and scale factor.
+
+    Raises:
+        ValueError: If training is True and no random generator is provided.
+    """
 
     source = torch.as_tensor(coords, dtype=torch.float32)
     
@@ -226,8 +332,23 @@ def preprocess_coordinates(coords: torch.Tensor, *, training: bool, rng: Optiona
     return centered, transform
 
 
-# Reverse the CoordinateTransform applied to a molecule's coordinates, returning the original coordinates.
+
 def inverse_coordinates(coords: torch.Tensor, transform: CoordinateTransform) -> torch.Tensor:
+    """Invert the coordinate transformation recorded during preprocessing.
+    Reverses the rotation, restores the original coordinate scale, and adds
+    back the original molecular center.
+
+    Args:
+        coords: Transformed coordinates with shape [N, 3].
+        transform: Metadata returned by ``preprocess_coordinates``.
+
+    Returns:
+        Coordinates reconstructed in the original coordinate frame, with
+        shape [N, 3] and units of angstroms.
+
+    Raises:
+        ValueError: If ``coords`` does not have shape [N, 3].
+    """
     
     normalized = torch.as_tensor(coords, dtype=torch.float32)
     if normalized.ndim != 2 or normalized.shape[1] != 3:
@@ -235,19 +356,3 @@ def inverse_coordinates(coords: torch.Tensor, transform: CoordinateTransform) ->
     # Forward uses row vectors @ R.T; inverse therefore uses @ R.
     unrotated = normalized @ transform.rotation_matrix
     return unrotated * transform.scale + transform.center
-
-
-
-
-# fixme:
-def collate_molecules(
-    molecules: list[PreparedMolecule],
-    *,
-    pad_to: Optional[int] = None,
-) -> dict[str, torch.Tensor | tuple[Optional[str], ...]]:
-    """Compatibility wrapper; batching is implemented in :mod:`batcher`."""
-    try:
-        from .batcher import collate_molecules as batch_molecules
-    except ImportError:  # Support direct imports when src/data is on PYTHONPATH.
-        from batcher import collate_molecules as batch_molecules
-    return batch_molecules(molecules, pad_to=pad_to)
