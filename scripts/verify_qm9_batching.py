@@ -32,7 +32,7 @@ for import_path in (PROJECT_ROOT / "src" / "data", PROJECT_ROOT / "src" / "data"
 
 from qm9_preprocessing import CoordinateTransform, PreparedMolecule, preprocess_molecule
 from qm9_data_loader import DEFAULT_QM9_DATA_DIR, load_qm9_split
-from batcher import collate_molecules
+from batching.batcher import collate_molecules
 from qm9_bucket_sampler import DEFAULT_BUCKET_SIZES, BucketBatchSampler
 
 

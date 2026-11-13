@@ -56,6 +56,7 @@ class CoordinateTransform:
     center: torch.Tensor
     rotation_matrix: torch.Tensor
     scale: float = COORD_SCALE
+    units: str = "angstrom"
 
 
 @dataclass(frozen=True)
@@ -78,8 +79,8 @@ class PreparedMolecule:
     bonds: torch.Tensor
     atom_mask: torch.Tensor
     atom_count: int
-    # molecule_id: Optional[str]
     coordinate_transform: CoordinateTransform
+    molecule_id: Optional[str] = None
     
 
 
@@ -116,7 +117,10 @@ def preprocess_molecule(molecule: RawMolecule, *, training: bool = False, rng: O
     coords, coord_transform = preprocess_coordinates(molecule.coords, training=training, rng=rng)
     
     # 2. Encode atomic numbers and formal charges as categorical class IDs.
-    atom_types = encode_atoms(molecule.atomic_numbers)
+    atomic_numbers = getattr(molecule, "atomic_numbers", getattr(molecule, "atomics", None))
+    if atomic_numbers is None:
+        raise ValueError("molecule is missing atomic_numbers/atomics")
+    atom_types = encode_atoms(atomic_numbers)
     charges = encode_charges(molecule.charges)
     
     # 3. Determine and validate the number of atoms.
@@ -136,8 +140,8 @@ def preprocess_molecule(molecule: RawMolecule, *, training: bool = False, rng: O
         bonds=bonds,
         atom_mask=torch.ones(n_atoms, dtype=torch.bool),
         atom_count=n_atoms,
-        # molecule_id=molecule.str_id,
         coordinate_transform=coord_transform,
+        molecule_id=getattr(molecule, "molecule_id", getattr(molecule, "str_id", None)),
     )
 
 
@@ -159,10 +163,14 @@ def _as_long_1d(values: torch.Tensor) -> torch.Tensor:
         ValueError: If the converted tensor is not one-dimensional.
     """
     
-    tensor = torch.as_tensor(values, dtype=torch.long)
+    tensor = torch.as_tensor(values)
     if tensor.ndim != 1:
         raise ValueError(f"Must have shape [N], got {tuple(tensor.shape)}")
-    return tensor
+    if tensor.dtype not in {
+        torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64
+    }:
+        raise ValueError(f"Values must have an integer dtype, got {tensor.dtype}")
+    return tensor.to(dtype=torch.long)
 
 
 def encode_atoms(atomic_numbers: torch.Tensor) -> torch.Tensor:
@@ -177,20 +185,18 @@ def encode_atoms(atomic_numbers: torch.Tensor) -> torch.Tensor:
         A torch.long tensor of class IDs with shape [N].
     """
     values = _as_long_1d(atomic_numbers)
-    # check if all atoms are in the known set
-    # unknown = sorted(set(values.tolist()) - set(ATOM_TO_CLASS))
-    # if unknown:
-        # raise ValueError(f"Unsupported QM9 atomic numbers: {unknown}")
+    unknown = sorted(set(values.tolist()) - set(ATOM_TO_CLASS))
+    if unknown:
+        raise ValueError(f"Unsupported QM9 atomic numbers: {unknown}")
     return torch.tensor([ATOM_TO_CLASS[int(value)] for value in values], dtype=torch.long)
 
-'''
+
 def decode_atoms(atom_classes: torch.Tensor) -> torch.Tensor:
+    """Decode atom class IDs to QM9 atomic numbers."""
     values = _as_long_1d(atom_classes)
-    # check if all atoms are in the known set
-    # if bool(((values < 0) | (values >= len(ATOM_NUMBERS))).any()):
-        # raise ValueError("atom class ID is outside the project vocabulary")
+    if bool(((values < 0) | (values >= len(ATOM_NUMBERS))).any()):
+        raise ValueError("atom class ID is outside the project vocabulary")
     return torch.tensor([ATOM_NUMBERS[int(value)] for value in values], dtype=torch.long)
-'''
 
 
 def encode_charges(charges: torch.Tensor) -> torch.Tensor:
@@ -206,20 +212,18 @@ def encode_charges(charges: torch.Tensor) -> torch.Tensor:
     """
     
     values = _as_long_1d(charges)
-    # check if all charges are in the known set
-    # unknown = sorted(set(values.tolist()) - set(CHARGE_TO_CLASS))
-    # if unknown:
-        # raise ValueError(f"Unsupported QM9 formal charges: {unknown}")
+    unknown = sorted(set(values.tolist()) - set(CHARGE_TO_CLASS))
+    if unknown:
+        raise ValueError(f"Unsupported QM9 formal charges: {unknown}")
     return torch.tensor([CHARGE_TO_CLASS[int(value)] for value in values], dtype=torch.long)
 
-'''
+
 def decode_charges(charge_classes: torch.Tensor) -> torch.Tensor:
+    """Decode charge class IDs to formal charges."""
     values = _as_long_1d(charge_classes)
-    # check if all charges are in the known set
-    # if bool(((values < 0) | (values >= len(CHARGE_VALUES))).any()):
-        # raise ValueError("charge class ID is outside the project vocabulary")
+    if bool(((values < 0) | (values >= len(CHARGE_VALUES))).any()):
+        raise ValueError("charge class ID is outside the project vocabulary")
     return torch.tensor([CHARGE_VALUES[int(value)] for value in values], dtype=torch.long)
-'''
 
 
 def dense_bond_classes(bond_indices: torch.Tensor, bond_types: torch.Tensor, n_atoms: int) -> torch.Tensor:
@@ -253,6 +257,12 @@ def dense_bond_classes(bond_indices: torch.Tensor, bond_types: torch.Tensor, n_a
         raise ValueError("bond_indices and bond_types must have equal edge counts")
     if n_atoms < 1:
         raise ValueError("n_atoms must be positive")
+    if indices.numel() and (
+        bool((indices < 0).any()) or bool((indices >= n_atoms).any())
+    ):
+        raise ValueError(f"bond endpoint is outside [0, {n_atoms})")
+    if types.numel() and bool(((types < 1) | (types >= N_BOND_CLASSES)).any()):
+        raise ValueError(f"bond types must be in the range [1, {N_BOND_CLASSES})")
 
     # Dense matrix init
     dense = torch.full((n_atoms, n_atoms), NO_BOND, dtype=torch.long)
@@ -260,8 +270,8 @@ def dense_bond_classes(bond_indices: torch.Tensor, bond_types: torch.Tensor, n_a
     seen: set[tuple[int, int]] = set()
     # For each pair of indices and bond type, fill the dense matrix
     for (src, dst), bond_type in zip(indices.tolist(), types.tolist()):
-        # if src < 0 or dst < 0 or src >= n_atoms or dst >= n_atoms:
-            # raise ValueError(f"bond endpoint {(src, dst)} is outside [0, {n_atoms})")
+        if src == dst:
+            raise ValueError("self bonds are not allowed")
         
         # seen check
         key = (min(src, dst), max(src, dst))
@@ -302,10 +312,10 @@ def preprocess_coordinates(coords: torch.Tensor, *, training: bool, rng: Optiona
 
     source = torch.as_tensor(coords, dtype=torch.float32)
     
-    #if source.ndim != 2 or source.shape[1] != 3 or source.shape[0] < 1:
-        #raise ValueError(f"coords must have shape [N,3] with N>0, got {tuple(source.shape)}")
-    #if not bool(torch.isfinite(source).all()):
-        #raise ValueError("coords contain non-finite values")
+    if source.ndim != 2 or source.shape[1] != 3 or source.shape[0] < 1:
+        raise ValueError(f"coords must have shape [N,3] with N>0, got {tuple(source.shape)}")
+    if not bool(torch.isfinite(source).all()):
+        raise ValueError("coords contain non-finite values")
 
     # Center computation
     center = source.mean(dim=0)

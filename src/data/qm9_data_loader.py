@@ -47,12 +47,12 @@ class RawMolecule:
 class Qm9Split(Dataset[RawMolecule]):
     """Indexable raw molecule dataset backed by one ``.smol`` split."""
 
-    def __init__(self, split: str, smol_batch: Sequence[object], source_path: Path):
+    def __init__(self, split: str, smol_batch: Sequence[object], source_path: Optional[Path] = None):
         if split not in QM9_SPLITS:
             raise ValueError(f"Unknown QM9 split {split!r}; expected one of {', '.join(QM9_SPLITS)}")
         self.split = split
         self._smol_batch = smol_batch
-        self.source_path = source_path
+        self.source_path = Path(source_path) if source_path is not None else Path()
 
     def __len__(self) -> int:
         return len(self._smol_batch)
@@ -83,11 +83,9 @@ def load_qm9_split(split: str, data_dir: Path = DEFAULT_QM9_DATA_DIR) -> Qm9Spli
     return Qm9Split(split, _load_smol_records(path), path)
 
 
-'''
 def load_qm9_splits(data_dir: Path = DEFAULT_QM9_DATA_DIR) -> dict[str, Qm9Split]:
     """Load and return all three splits keyed by ``train``, ``val``, and ``test``."""
     return {split: load_qm9_split(split, data_dir) for split in QM9_SPLITS}
-'''
 
 
 # --------------------------------------------
@@ -226,7 +224,8 @@ def _required_tensor(molecule: object, name: str) -> Tensor:
 
 def _extract_record(molecule: object) -> RawMolecule:
     coords = _required_tensor(molecule, "coords")
-    atomic_numbers = _required_tensor(molecule, "atomic_numbers")
+    atomic_field = "atomic_numbers" if hasattr(molecule, "atomic_numbers") else "atomics"
+    atomic_numbers = _required_tensor(molecule, atomic_field)
     charges = _required_tensor(molecule, "charges")
     bond_indices = _required_tensor(molecule, "bond_indices")
     bond_types = _required_tensor(molecule, "bond_types")

@@ -5,8 +5,8 @@ From the ``RMSW-molecular-generation`` directory, run for example::
     ./.venv/bin/python scripts/smoke_test_egnn_qm9.py --split train --num-batches 2
 
 Categorical inputs here use a simple uniform-to-clean interpolation solely to
-exercise model inputs and outputs. This script does not implement or validate
-the categorical flow path or a training objective.
+exercise model inputs and outputs. The coordinate velocity prediction loss is
+computed against the target velocity from the same centered Gaussian path.
 """
 
 from __future__ import annotations
@@ -25,10 +25,16 @@ SRC = PROJECT_ROOT / "src"
 for module_path in (SRC, SRC / "data", SRC / "data" / "batching"):
     sys.path.insert(0, str(module_path))
 
-from batcher import collate_molecules  # noqa: E402
+from batching.batcher import collate_molecules  # noqa: E402
+from flows.coordinate_flow import (  # noqa: E402
+    interpolate_coordinates,
+    sample_gaussian_noise,
+    target_velocity,
+)
 from models.molecular_generator import ModelState, MolecularGenerator  # noqa: E402
 from qm9_data_loader import DEFAULT_QM9_DATA_DIR, QM9_SPLITS, load_qm9_split  # noqa: E402
 from qm9_preprocessing import preprocess_molecule  # noqa: E402
+from training.losses import coordinate_velocity_loss  # noqa: E402
 
 
 def _parse_args() -> argparse.Namespace:
@@ -47,7 +53,9 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _make_noisy_state(batch: dict[str, torch.Tensor], generator: torch.Generator) -> tuple[ModelState, torch.Tensor]:
+def _make_noisy_state(
+    batch: dict[str, torch.Tensor], generator: torch.Generator
+) -> tuple[ModelState, torch.Tensor, torch.Tensor]:
     """Create valid model inputs from a real batch for a forward smoke check."""
     coords = batch["coords"]
     atom_mask = batch["atom_mask"]
@@ -61,11 +69,9 @@ def _make_noisy_state(batch: dict[str, torch.Tensor], generator: torch.Generator
     atom_mask_f = atom_mask[..., None].to(dtype)
     pair_mask_f = pair_mask[..., None].to(dtype)
 
-    # Center an independent Gaussian prior per molecule before interpolating.
-    noise = torch.randn(coords.shape, generator=generator, device=device, dtype=dtype) * atom_mask_f
-    counts = atom_counts.clamp_min(1).to(dtype)[:, None, None]
-    noise = (noise - noise.sum(dim=1, keepdim=True) / counts * atom_mask_f) * atom_mask_f
-    coords_t = ((1.0 - time[:, None, None]) * noise + time[:, None, None] * coords) * atom_mask_f
+    noise = sample_gaussian_noise(atom_mask, dtype=dtype, generator=generator)
+    coords_t = interpolate_coordinates(noise, coords, time, atom_mask)
+    velocity_target = target_velocity(noise, coords, atom_mask)
 
     atom_clean = torch.nn.functional.one_hot(batch["atom_types"], num_classes=5).to(dtype)
     charge_clean = torch.nn.functional.one_hot(batch["charges"], num_classes=3).to(dtype)
@@ -84,7 +90,7 @@ def _make_noisy_state(batch: dict[str, torch.Tensor], generator: torch.Generator
         atom_counts=atom_counts,
         pair_mask=pair_mask,
     )
-    return state, time
+    return state, time, velocity_target
 
 
 def _check_prediction(prediction, batch: dict[str, torch.Tensor]) -> None:
@@ -165,7 +171,7 @@ def main() -> None:
                   f"atom counts={batch['atom_counts'].tolist()}, padded coords={tuple(batch['coords'].shape)}")
 
             print("    creating centered coordinate and categorical interpolation inputs...")
-            state, time = _make_noisy_state(batch, generator)
+            state, time, velocity_target = _make_noisy_state(batch, generator)
             atom_mask = batch["atom_mask"]
             pair_mask = batch["pair_mask"]
             print(
@@ -176,6 +182,9 @@ def main() -> None:
 
             print("    running molecular-generator forward pass...")
             prediction = model(state, time)
+            loss_coord = coordinate_velocity_loss(
+                prediction.coord_velocity, velocity_target, atom_mask
+            )
             print("    checking output shapes, finite values, masks, bond symmetry, and centered velocity...")
             _check_prediction(prediction, batch)
             center_error = _max_abs(prediction.coord_velocity.sum(dim=1))
@@ -187,7 +196,8 @@ def main() -> None:
             print(
                 "    checks passed: "
                 f"coord_velocity={tuple(prediction.coord_velocity.shape)} "
-                f"(max|v|={_max_abs(prediction.coord_velocity):.4f}, "
+                f"(loss_coord={loss_coord.item():.6f}, "
+                f"max|v|={_max_abs(prediction.coord_velocity):.4f}, "
                 f"center residual={center_error:.2e}, padded max={padded_velocity:.1f}), "
                 f"atom_logits={tuple(prediction.atom_logits.shape)}, "
                 f"charge_logits={tuple(prediction.charge_logits.shape)}, "

@@ -1,15 +1,22 @@
 """Batch preprocessed QM9 molecules into padded model inputs."""
 
+from __future__ import annotations
+
 import torch
 
-from qm9_preprocessing import PreparedMolecule
+try:
+    from ..qm9_preprocessing import PreparedMolecule
+except ImportError:  # Support the project's historical top-level import layout.
+    from qm9_preprocessing import PreparedMolecule
 
 
 # --------------------------------------------
 # Interface 3.1 (after Preprocessing)
 # --------------------------------------------
 
-def collate_molecules(molecules: list[PreparedMolecule]) -> dict[str, torch.Tensor]:
+def collate_molecules(
+    molecules: list[PreparedMolecule], *, pad_to: int | None = None
+) -> dict[str, torch.Tensor | tuple[str | None, ...]]:
     """Pad prepared molecules and construct atom and pair masks.
 
     Molecules are padded to the maximum atom count in the current batch.
@@ -28,10 +35,13 @@ def collate_molecules(molecules: list[PreparedMolecule]) -> dict[str, torch.Tens
     if not molecules:
         raise ValueError("cannot collate an empty molecule list")
 
-    '''
+    max_atoms = max(molecule.atom_count for molecule in molecules)
+    n_padded = max_atoms if pad_to is None else pad_to
+    if not isinstance(n_padded, int) or isinstance(n_padded, bool) or n_padded < max_atoms:
+        raise ValueError(f"pad_to must be an integer at least {max_atoms}")
+
     for index, molecule in enumerate(molecules):
-        
-        # Validate the tensor shapes
+        n = molecule.atom_count
         expected_shapes = {
             "coords": (n, 3),
             "atom_types": (n,),
@@ -41,25 +51,18 @@ def collate_molecules(molecules: list[PreparedMolecule]) -> dict[str, torch.Tens
         }
         for field, expected in expected_shapes.items():
             value = getattr(molecule, field)
-            if not isinstance(value, torch.Tensor):
-                raise ValueError(f"molecule {index} {field} must be a torch.Tensor")
-            actual = tuple(value.shape)
-            if actual != expected:
+            if not isinstance(value, torch.Tensor) or tuple(value.shape) != expected:
+                actual = tuple(value.shape) if isinstance(value, torch.Tensor) else type(value).__name__
                 raise ValueError(
                     f"molecule {index} {field} must have shape {expected} "
                     f"for atom_count={n}, got {actual}"
                 )
-        
-        # Validate the mask
-        mask = molecule.atom_mask
-        if mask.dtype != torch.bool:
+        if molecule.atom_mask.dtype != torch.bool:
             raise ValueError(f"molecule {index} atom_mask must have dtype torch.bool")
-        if not bool(mask.all()):
+        if not bool(molecule.atom_mask.all()):
             raise ValueError(
                 f"molecule {index} atom_mask must mark all first atom_count positions as real"
             )
-    '''
-    n_padded = max(molecule.atom_count for molecule in molecules)
     batch_size = len(molecules)
     
     # batch tensors init and padding
@@ -92,4 +95,5 @@ def collate_molecules(molecules: list[PreparedMolecule]) -> dict[str, torch.Tens
         "atom_mask": atom_mask,
         "atom_counts": atom_mask.sum(dim=1, dtype=torch.long),
         "pair_mask": pair_mask,
+        "molecule_ids": tuple(getattr(molecule, "molecule_id", None) for molecule in molecules),
     }

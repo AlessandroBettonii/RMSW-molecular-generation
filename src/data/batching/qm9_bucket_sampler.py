@@ -25,14 +25,14 @@ class BucketBatchSampler(Sampler[list[int]]):
         self,
         molecules: list[PreparedMolecule],
         batch_size: int, 
-        bucket_sizes: list[int] = DEFAULT_BUCKET_SIZES,
+        bucket_sizes: Sequence[int] = DEFAULT_BUCKET_SIZES,
         *,
         shuffle: bool = True,
         drop_last: bool = False, # Whether to discard incomplete batches
         seed: Optional[int] = None,
         generator: Optional[torch.Generator] = None,
     ):
-        if not isinstance(batch_size, int) or batch_size <= 0:
+        if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
         if not isinstance(shuffle, bool):
             raise ValueError(f"shuffle must be a bool, got {type(shuffle).__name__}")
@@ -44,6 +44,13 @@ class BucketBatchSampler(Sampler[list[int]]):
             raise ValueError("generator must be a torch.Generator")
         if seed is not None and generator is not None:
             raise ValueError("provide either seed or generator, not both")
+
+        if not isinstance(bucket_sizes, Sequence) or isinstance(bucket_sizes, (str, bytes)) or not bucket_sizes:
+            raise ValueError("bucket_sizes must be a non-empty sequence of positive integers")
+        if any(not isinstance(size, int) or isinstance(size, bool) or size <= 0 for size in bucket_sizes):
+            raise ValueError("bucket_sizes must contain only positive integers")
+        if any(left >= right for left, right in zip(bucket_sizes, bucket_sizes[1:])):
+            raise ValueError("bucket_sizes must be strictly increasing")
 
 
         self.batch_size = batch_size
@@ -58,11 +65,18 @@ class BucketBatchSampler(Sampler[list[int]]):
         buckets: list[list[int]] = [[] for _ in self.bucket_sizes]
         for index, molecule in enumerate(molecules):
             atom_count = getattr(molecule, "atom_count", None)
-            bucket_index = next(
-                bucket_index
-                for bucket_index, limit in enumerate(self.bucket_sizes)
-                if atom_count <= limit
-            )
+            if not isinstance(atom_count, int) or isinstance(atom_count, bool) or atom_count <= 0:
+                raise ValueError(f"molecule {index} atom_count must be a positive integer, got {atom_count!r}")
+            try:
+                bucket_index = next(
+                    bucket_index
+                    for bucket_index, limit in enumerate(self.bucket_sizes)
+                    if atom_count <= limit
+                )
+            except StopIteration as exc:
+                raise ValueError(
+                    f"molecule {index} atom_count {atom_count} exceeding the largest bucket {self.bucket_sizes[-1]}"
+                ) from exc
             buckets[bucket_index].append(index)
         self._buckets = tuple(tuple(indices) for indices in buckets)
 
