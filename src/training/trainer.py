@@ -275,10 +275,13 @@ def train_epoch(
     scheduler: Any | None = None,
     max_optimizer_steps: int | None = None,
     skip_optimizer_steps: int = 0,
-    log_interval: int = 1,
+    log_interval: int = 0,
     epoch: int | None = None,
 ) -> dict[str, float | int]:
-    """Train one pass over a batch loader using only the coordinate objective."""
+    """Train one pass over a batch loader using only the coordinate objective.
+
+    Set ``log_interval`` to zero to disable optimizer-step loss messages.
+    """
     device = torch.device(device)
     if gradient_accumulation_steps < 1:
         raise ValueError("gradient_accumulation_steps must be positive")
@@ -286,8 +289,8 @@ def train_epoch(
         raise ValueError("max_optimizer_steps must be positive or None")
     if skip_optimizer_steps < 0:
         raise ValueError("skip_optimizer_steps must be non-negative")
-    if log_interval < 1:
-        raise ValueError("log_interval must be positive")
+    if log_interval < 0:
+        raise ValueError("log_interval must be non-negative")
     if generator is None:
         generator = _device_generator(device, 0)
     flow = flow or CoordinateFlow()
@@ -333,7 +336,7 @@ def train_epoch(
         if scheduler is not None:
             scheduler.step()
         optimizer_steps += 1
-        if optimizer_steps % log_interval == 0:
+        if log_interval and optimizer_steps % log_interval == 0:
             epoch_label = f"epoch={epoch + 1} " if epoch is not None else ""
             print(
                 f"{epoch_label}iteration={optimizer_steps} "
@@ -562,7 +565,7 @@ def fit_coordinate_flow(
     resume_from: str | Path | None = None,
     optimizer: Optimizer | None = None,
     run_metadata: Mapping[str, Any] | None = None,
-    log_interval: int = 1,
+    log_interval: int = 10,
 ) -> list[dict[str, Any]]:
     """Run coordinate-only flow matching, validation, and checkpointing.
 
@@ -570,8 +573,11 @@ def fit_coordinate_flow(
     collated QM9 batch dictionaries.  Training bucket samplers with
     ``set_epoch`` are advanced once per epoch.  Validation recreates its RNG
     from the same seed on every epoch, so checkpoint comparisons use identical
-    path samples.
+    path samples. Losses are printed every ``log_interval`` completed epochs;
+    optimizer-step logging is disabled for this fit loop.
     """
+    if log_interval < 1:
+        raise ValueError("log_interval must be positive")
     if device is None:
         device = next(model.parameters()).device
     device = torch.device(device)
@@ -650,7 +656,7 @@ def fit_coordinate_flow(
                 else None
             ),
             skip_optimizer_steps=resume_group,
-            log_interval=log_interval,
+            log_interval=0,
             epoch=epoch_index,
         )
         global_step += int(epoch_train["optimizer_steps"])
@@ -683,6 +689,19 @@ def fit_coordinate_flow(
             "learning_rate": float(optimizer.param_groups[0]["lr"]),
         }
         history.append(record)
+
+        if epoch_completed and (epoch_index + 1) % log_interval == 0:
+            validation_loss = (
+                f"{float(validation_metrics['total']):.6f}"
+                if validation_metrics is not None
+                else "n/a"
+            )
+            print(
+                f"epoch={epoch_index + 1} "
+                f"train_loss={float(epoch_train['total']):.6f} "
+                f"validation_loss={validation_loss}",
+                flush=True,
+            )
 
         improved = validation_metrics is not None and float(validation_metrics["total"]) < best_validation_loss
         if improved:

@@ -2,15 +2,22 @@
 
 Example::
 
-    python scripts/train_coordinate_baseline.py --data-dir data/qm9/smol \
-        --checkpoint-dir checkpoints/coordinate-only --device cuda
+    CUDA_VISIBLE_DEVICES=0 python scripts/train_coordinate_baseline.py \
+        --device cuda:0 \
+        --data-dir "$PWD/data/qm9/smol" \
+        --checkpoint-dir "$PWD/checkpoints/coordinate-trial" \
+        --batch-size 32 \
+        --num-workers 0 \
+        --epochs 30 \
+        --max-train-molecules 5000 \
+        --max-validation-molecules 1000 \
+        --log-interval 10
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 from pathlib import Path
 import sys
 
@@ -49,8 +56,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--log-interval",
         type=int,
-        default=1,
-        help="print the coordinate loss every N optimizer iterations (default: every iteration)",
+        default=10,
+        help="print train and validation losses every N completed epochs (default: 10)",
     )
     return parser.parse_args()
 
@@ -137,7 +144,7 @@ def main() -> None:
     )
 
     model = MolecularGenerator(EGNNConfig(max_atoms=config.bucket_sizes[-1])).to(args.device)
-    history = fit_coordinate_flow(
+    fit_coordinate_flow(
         model,
         train_loader,
         validation_loader,
@@ -161,8 +168,6 @@ def main() -> None:
             "data_loader_worker_seed": config.resolved_data_order_seed + 1,
         },
     )
-    for record in history:
-        print(json.dumps(record, sort_keys=True))
 
 
 if __name__ == "__main__":
