@@ -83,9 +83,7 @@ run_experiment() {
 # TEST A: SAME OPTIMIZER STEPS
 # ==========================================
 
-run_experiment "A_batch32_10k" 32 10000
-run_experiment "A_batch64_10k" 64 10000
-run_experiment "A_batch128_10k" 128 10000
+
 
 # ==========================================
 # TEST B: SAME NUMBER OF MOLECULES
