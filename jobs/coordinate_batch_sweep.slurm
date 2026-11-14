@@ -15,6 +15,7 @@ PROJECT_DIR="/nobackup/proj/flash/azizpour-group-alvis/personal/bettoni/RMSW-mol
 
 cd "$PROJECT_DIR"
 
+module load GPU/PyTorch/2.9.1-CUDA-12.9.1-eb
 source .venv/bin/activate
 
 mkdir -p logs
@@ -63,7 +64,7 @@ run_experiment() {
 
     mkdir -p "$CHECKPOINT_DIR"
 
-    srun python scripts/train_coordinate_baseline.py \
+    srun python -u scripts/train_coordinate_baseline.py \
         --device cuda:0 \
         --data-dir "$DATA_DIR" \
         --checkpoint-dir "$CHECKPOINT_DIR" \
@@ -71,7 +72,7 @@ run_experiment() {
         --num-workers 0 \
         --learning-rate "$LR" \
         --max-optimizer-steps "$STEPS" \
-        --log-interval 100 \
+        --log-interval 1 \
         2>&1 | tee "$LOG_FILE"
 
     echo "Finished: $NAME"
