@@ -330,7 +330,7 @@ class VanillaEgnnGenerator(nn.Module):
             counts = self.count_projection(self.count_embedding(atom_counts.long()))
             nodes_state = nodes_state + counts[:, None, :]
         time_embedding = self.time_embedding(time.to(dtype=coords.dtype))
-        nodes_state = (nodes_state + time_embedding[:, None, :]) * node_mask
+        #nodes_state = (nodes_state + time_embedding[:, None, :]) * node_mask
         edges_state = self.edge_input(bond_features) * pair_mask.unsqueeze(-1).to(coords.dtype)
         centered_coords = coords * node_mask
         coord_velocity, nodes_state, edges_state = self.dynamics(

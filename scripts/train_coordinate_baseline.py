@@ -52,6 +52,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--resume-from", type=Path)
     parser.add_argument("--max-train-molecules", type=int, help="optional cap for a short initial run")
+    parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--max-validation-molecules", type=int, help="optional cap for a short initial run")
     parser.add_argument(
         "--log-interval",
@@ -100,6 +101,7 @@ def main() -> None:
         num_workers=args.num_workers,
         sigma_coord=args.sigma_coord,
         seed=args.seed,
+        learning_rate=args.learning_rate,
     )
     seed_everything(args.seed)
     train_raw, train_molecules = _prepare_split(

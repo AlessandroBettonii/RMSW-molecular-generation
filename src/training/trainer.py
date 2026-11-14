@@ -46,7 +46,7 @@ class TrainingConfig:
 
     epochs: int | None = 100
     max_optimizer_steps: int | None = None
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4
     weight_decay: float = 1e-4
     warmup_fraction: float = 0.05
     min_learning_rate: float = 1e-6
