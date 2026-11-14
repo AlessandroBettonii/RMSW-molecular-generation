@@ -64,7 +64,7 @@ run_experiment() {
 
     mkdir -p "$CHECKPOINT_DIR"
 
-    srun python -u scripts/train_coordinate_baseline.py \
+    python -u scripts/train_coordinate_baseline.py \
         --device cuda:0 \
         --data-dir "$DATA_DIR" \
         --checkpoint-dir "$CHECKPOINT_DIR" \
