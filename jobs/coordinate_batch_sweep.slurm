@@ -1,4 +1,3 @@
-
 #!/bin/bash
 #SBATCH -A naiss2026-3-466-gpu
 #SBATCH -p gpu
