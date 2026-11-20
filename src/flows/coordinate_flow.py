@@ -17,6 +17,10 @@ import math
 import torch
 
 
+# --------------------------------------------
+# Data Classes
+# --------------------------------------------
+
 @dataclass(frozen=True)
 class CoordinatePathConfig:
     """Configuration for the centered Gaussian coordinate prior."""

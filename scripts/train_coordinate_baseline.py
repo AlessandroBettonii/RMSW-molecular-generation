@@ -43,17 +43,22 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_QM9_DATA_DIR)
     parser.add_argument("--checkpoint-dir", type=Path, default=PROJECT_ROOT / "checkpoints" / "coordinate-only")
+    # training hyper parameters
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--max-optimizer-steps", type=int)
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--sigma-coord", type=float, default=1.0)
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--resume-from", type=Path)
-    parser.add_argument("--max-train-molecules", type=int, help="optional cap for a short initial run")
     parser.add_argument("--learning-rate", type=float, default=3e-4)
+    # hardware configuration
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    # Reproducibility and resuming
+    parser.add_argument("--resume-from", type=Path)
+    parser.add_argument("--seed", type=int, default=0)
+    # Dataset size limitations
+    parser.add_argument("--max-train-molecules", type=int, help="optional cap for a short initial run")
     parser.add_argument("--max-validation-molecules", type=int, help="optional cap for a short initial run")
+    # Logging
     parser.add_argument(
         "--log-interval",
         type=int,
@@ -65,22 +70,29 @@ def parse_args() -> argparse.Namespace:
 
 def _prepare_split(split: str, data_dir: Path, *, training: bool, seed: int, limit: int | None):
     raw = load_qm9_split(split, data_dir)
+    # Select the molecules (limit=None, all molecules are selected)
     indices = range(min(len(raw), limit)) if limit is not None else range(len(raw))
+    # NumPy random number generator for coordinates rotations (data augmentation.)
     rng = np.random.default_rng(seed) if training else None
+    # Preprocessing pipeline to every selected molecule
     prepared = [preprocess_molecule(raw[index], training=training, rng=rng) for index in indices]
+    
     return raw, prepared
 
-
+"""
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+"""
 
 
 def main() -> None:
     args = parse_args()
+    
+    # validate arguments
     if args.batch_size < 1 or args.epochs < 1 or args.num_workers < 0:
         raise ValueError("batch size and epochs must be positive; workers must be non-negative")
     if args.log_interval < 1:
@@ -94,7 +106,9 @@ def main() -> None:
     if args.max_validation_molecules is not None and args.max_validation_molecules < 1:
         raise ValueError("--max-validation-molecules must be positive")
 
+    # create training configuration
     config = TrainingConfig(
+        # either epoch based or optimizer-step based training
         epochs=None if args.max_optimizer_steps is not None else args.epochs,
         max_optimizer_steps=args.max_optimizer_steps,
         batch_size=args.batch_size,
@@ -103,7 +117,11 @@ def main() -> None:
         seed=args.seed,
         learning_rate=args.learning_rate,
     )
+    
+    # seed everything for reproducibility
     seed_everything(args.seed)
+    
+    # prepare train and validation split, retrieving both raw and preprocessed molecules
     train_raw, train_molecules = _prepare_split(
         "train", args.data_dir, training=True, seed=config.resolved_coordinate_augmentation_seed,
         limit=args.max_train_molecules,
@@ -112,6 +130,8 @@ def main() -> None:
         "val", args.data_dir, training=False, seed=config.resolved_validation_seed,
         limit=args.max_validation_molecules,
     )
+    
+    # Bucket-per-number-of-atoms generation
     train_sampler = BucketBatchSampler(
         train_molecules,
         args.batch_size,
@@ -128,6 +148,8 @@ def main() -> None:
         drop_last=False,
         seed=config.resolved_validation_seed + 1,
     )
+    
+    # Data Loaders
     train_loader_generator = torch.Generator().manual_seed(config.resolved_data_order_seed + 1)
     validation_loader_generator = torch.Generator().manual_seed(config.resolved_validation_seed + 2)
     train_loader = DataLoader(
@@ -145,7 +167,10 @@ def main() -> None:
         generator=validation_loader_generator,
     )
 
+    # Model generation
     model = MolecularGenerator(EGNNConfig(max_atoms=config.bucket_sizes[-1])).to(args.device)
+    
+    # Model training
     fit_coordinate_flow(
         model,
         train_loader,
@@ -159,8 +184,8 @@ def main() -> None:
             "dataset": "QM9",
             "train_source": str(train_raw.source_path),
             "validation_source": str(val_raw.source_path),
-            "train_sha256": _sha256(train_raw.source_path),
-            "validation_sha256": _sha256(val_raw.source_path),
+            #"train_sha256": _sha256(train_raw.source_path),
+            #"validation_sha256": _sha256(val_raw.source_path),
             "train_molecule_count": len(train_molecules),
             "validation_molecule_count": len(validation_molecules),
             "split_provenance": "existing project splits; provenance is provisional",

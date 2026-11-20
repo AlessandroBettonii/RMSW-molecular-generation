@@ -41,6 +41,7 @@ def mse(
     if not bool(has_entries.any()):
         # A batch with no valid atoms has no loss contribution.
         return predicted.new_zeros(())
+    
     return per_molecule[has_entries].mean()
 
 
@@ -54,6 +55,7 @@ def coordinate_velocity_loss(
         raise ValueError("coordinate velocities must have shape [B,N,3]")
     if atom_mask.shape != predicted_velocity.shape[:2]:
         raise ValueError("atom_mask must have shape [B,N]")
+    
     return mse(predicted_velocity, target_velocity, mask=atom_mask)
 
 
