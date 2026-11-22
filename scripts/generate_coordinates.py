@@ -2,10 +2,11 @@
 
 Example::
 
-    ./.venv/bin/python scripts/train_coordinate_baseline.py \
-  --max-optimizer-steps 1000 \
-  --max-train-molecules 4096 \
-  --max-validation-molecules 512
+    ./.venv/bin/python scripts/generate_coordinates.py \
+        checkpoints/coordinate-only/best.pt --counts 9 18 27 --steps 100
+
+For Phase 2 evaluation against QM9 (count prior, distances, step sweep) use
+``scripts/evaluate_coordinates.py`` instead.
 """
 
 from __future__ import annotations
