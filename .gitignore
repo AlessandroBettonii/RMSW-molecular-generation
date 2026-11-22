@@ -65,3 +65,6 @@ tensorboard/
 # ==============================
 /md/MODEL_INTERFACE_SPEC.md
 /md/NEXT_STEPS_FOR_MODEL_IMPLEMENTATION.md
+
+!checkpoints/release/
+!checkpoints/release/*.pt
