@@ -14,11 +14,17 @@ from dataclasses import dataclass
 import torch
 
 
+# --------------------------------------------
+# Data Class for Sampling in Generation
+# --------------------------------------------
+
 @dataclass(frozen=True)
 class EmpiricalCountPrior:
     """Categorical distribution over atom counts ``0..max_count``.
-
-    ``frequencies[k]`` is the number of training molecules with ``k`` atoms.
+    It's a lookup table built from the training set. It counts how many training molecules have each 
+    size and samples sizes in the same proportions.
+    
+    ``frequencies[k]`` is the number of training molecules with ``k`` atoms, like an histograms.
     """
 
     frequencies: torch.Tensor
@@ -31,6 +37,8 @@ class EmpiricalCountPrior:
         if bool((freq < 0).any()) or int(freq[1:].sum()) == 0 or int(freq[0]) != 0:
             raise ValueError("frequencies must be non-negative, with no zero-atom molecules")
 
+    # factory method: it creates and returns an instance of the class.
+    # prior = EmpiricalCountPrior.from_counts(counts)
     @classmethod
     def from_counts(cls, counts: Iterable[int], source: str = "train") -> "EmpiricalCountPrior":
         values = torch.as_tensor(list(counts), dtype=torch.long)
@@ -42,11 +50,13 @@ class EmpiricalCountPrior:
     def max_count(self) -> int:
         return int(self.frequencies.numel() - 1)
 
+    # converting frequencies into probabilities to sample from a categorical distribution
     @property
     def probabilities(self) -> torch.Tensor:
         freq = self.frequencies.to(torch.float64)
         return freq / freq.sum()
 
+    # randomly drawing atom counts: samples the molecular sizes used by the generator.
     def sample(self, num_samples: int, generator: torch.Generator | None = None) -> torch.Tensor:
         """Draw ``num_samples`` counts on CPU as ``int64``."""
         if num_samples < 1:
