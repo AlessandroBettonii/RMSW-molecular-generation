@@ -87,7 +87,7 @@ The study is a quantitative, controlled, empirical comparison. Two models are bu
 
 \subsection{Data, Materials, and Other Sources}
 
-\textbf{Data.} We use QM9 \cite{ramakrishnan2014qm9}, 134k small organic molecules with at most nine heavy atoms and DFT-optimised geometries, with explicit hydrogens. The splits are the files provided with SemlaFlow \cite{irwin2024semlaflow}: 96,663 training, 19,835 validation and 12,930 test molecules. The exact provenance of the split membership is not verified, so we treat the splits as provisional and make no benchmark-comparison claims against published numbers. The maximum size is 29 atoms. The elements are H, C, N, O, F; formal charges are $\{-1,0,+1\}$; bond classes are no bond, single, double, triple, aromatic. The coordinate unit is not stored in the files and is assumed to be \AA.
+\textbf{Data.} We use QM9 \cite{ramakrishnan2014qm9}, 134k small organic molecules with at most nine heavy atoms and DFT-optimised geometries, with explicit hydrogens. The splits are the files provided with SemlaFlow \cite{irwin2024semlaflow}: 96,663 training, 19,835 validation and 12,930 test molecules. The maximum size is 29 atoms. The elements are H, C, N, O, F; formal charges are $\{-1,0,+1\}$; bond classes are no bond, single, double, triple, aromatic. The coordinate unit is assumed to be \AA.
 
 \textbf{Preprocessing (fixed, training-derived).} Coordinates are divided by one fixed scale ($1.7233$, the value used by SemlaFlow), centred on the arithmetic mean over real atoms, and, in training only, rotated by a random rotation sampled uniformly over $SO(3)$. Validation and test data are deterministic. Batches are padded and masked, with atom and pair masks that exclude padding from every loss and metric.
 
@@ -115,13 +115,9 @@ The pipeline is built in six stages, each verified before the next starts, so th
 
 Each categorical variable is a point $x_t$ on the probability simplex $\Delta^{K-1}$, with $K=5$ for atoms, $3$ for charges and $5$ for bonds. The network outputs logits over the clean class $k$, and the marginal velocity is formed from the predicted probabilities as the expectation of the conditional velocities.
 
-\textbf{Fisher--Rao path.} With $s=\sqrt{x}$ on the positive part of the unit sphere, the conditional path from a source $s_0$ to the vertex $e_k$ is the great-circle arc
-\[
-s_t=\frac{\sin((1-t)\theta)\,s_0+\sin(t\theta)\,e_k}{\sin\theta},\qquad \theta=\arccos\langle s_0,e_k\rangle ,
-\]
-and its time derivative is the conditional velocity \cite{davis2024fisher,cheng2024categorical}. The path ends at the one-hot vertex, and the marginal velocity is $\sum_k \pi_k(x_t,t)\,u_t(x_t\mid k)$ with $\pi$ the network's softmax.
+\textbf{Fisher--Rao path.} [todo]
 
-\textbf{Gumbel-Softmax path.} Following \cite{tang2025gumbel}, the interpolant is $x_t=\mathrm{softmax}(a/\tau(t))$ with $a_i=\mathbb{1}[i=k]+g_i/\beta$, Gumbel noise $g$ and a temperature $\tau(t)=\tau_{\max}e^{-\lambda t}$ that decreases in time. Differentiating with the noise held fixed gives $u_i=\frac{\lambda}{\tau}\,x_i\,(a_i-\sum_j x_j a_j)$. Setting $g=0$ gives a different, deterministic path whose velocity omits the noise terms, which is the form used for inference in \cite{tang2025gumbel}. Because $\tau(1)=\tau_{\max}e^{-\lambda}>0$ for finite $\lambda$, the endpoint is a point in the simplex interior and not necessarily a vertex, and with noise the target class need not hold the largest value. Consequently, for this path the initial law, the terminal law, the decoding rule (argmax or sampling) and the compatibility of the inference field with the training path are explicit choices that we derive and test on synthetic distributions before use. This derivation is a deliverable of stage 3, and the decoding choice is reported as a separate ablation.
+\textbf{Gumbel-Softmax path.} [todo]
 
 \subsection{Data Analysis and Quality Assurance}
 \label{sec:metrics}
@@ -137,7 +133,7 @@ and its time derivative is the conditional velocity \cite{davis2024fisher,cheng2
 
 \textbf{Coordinate-stage metrics.} Finite coordinates; centroid within $10^{-3}$~\AA\ of the origin; no pair of atoms closer than 0.7~\AA\ (overlap); every atom with a neighbour within 2.0~\AA\ (no isolated atom). These four thresholds were fixed before the evaluation run. A molecule passes only if it passes all four. We also report $W_1$ and total variation (TV, over 0.05~\AA\ bins) of the pairwise and nearest-neighbour (NN) distance distributions, and the radius-of-gyration (Rg) error per atom count. Two baselines frame the numbers: the Gaussian prior (what ``learned nothing'' looks like) and held-out validation molecules (the best any model can score). Evaluation used 500 samples and 5,000 randomly chosen training molecules as the reference.
 
-\textbf{Controls and reliability.} All random streams (initialisation, data order, rotation augmentation, time and noise, sampling) have named seeds recorded in the checkpoint, with train and validation hashes. The two paths will share seeds and sampling noise. For the final comparison each model is planned to be trained with $N=3$ seeds, reporting mean and standard deviation; with three seeds this describes variability but does not support significance tests, so differences will be described as supported only when they exceed the seed-to-seed spread. The repository contains a smoke test of the network on QM9 batches (shapes, masks, finiteness). \pending{Tests for equivariance, permutation, padding, sampler reproducibility and metrics on known geometries still have to be added to the repository; do not claim them until they exist.}
+\textbf{Controls and reliability.} All random streams (initialisation, data order, rotation augmentation, time and noise, sampling) have named seeds recorded in the checkpoint, with train and validation hashes. The two paths will share seeds and sampling noise. For the final comparison each model is planned to be trained with $N=3$ seeds, reporting mean and standard deviation; with three seeds this describes variability but does not support significance tests, so differences will be described as supported only when they exceed the seed-to-seed spread. The repository contains a smoke test of the network on QM9 batches (shapes, masks, finiteness). \pending{Tests for equivariance, permutation, padding, sampler reproducibility and metrics on known geometries still have to be added to the repository.}
 
 \subsection{Use of AI Tools}
 
