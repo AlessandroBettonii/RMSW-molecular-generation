@@ -20,6 +20,11 @@
 # Cheap by design: a small subset, so this is minutes, not hours.  Run it
 # before committing GPU-days to jobs/joint_train_scaled.slurm.
 #
+# This runs at the BASELINE 4-layer / 128-wide capacity on purpose.  It tests
+# the implementation, not a new architecture: a model that cannot reproduce
+# molecules it has memorized is broken at any size.  Capacity is varied only
+# in jobs/joint_train_scaled.slurm.
+#
 #   MOLECULES  training molecules      (default: 256)
 #   STEPS      optimizer steps         (default: 20000)
 #
@@ -51,8 +56,11 @@ nvidia-smi
 
 test -d "$DATA_DIR" || { echo "ERROR: Dataset directory not found: $DATA_DIR"; exit 1; }
 
-# The training subset is also the validation subset: the point is to drive the
-# training loss down, not to measure generalization.
+# Validation is the first MOLECULES of the *val* split, so its loss is not
+# meaningful on a deliberately overfitted run; it exists only because the
+# trainer requires a validation loader when checkpointing.  Watch the TRAIN
+# loss in the log, and note that the evaluation below uses last.pt, since
+# best.pt is selected on that meaningless validation loss.
 python -u scripts/train_joint_baseline.py \
     --device cuda:0 \
     --data-dir "$DATA_DIR" \

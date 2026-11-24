@@ -238,9 +238,16 @@ than one allocation is reached by resubmitting the same command.
 ### 6.2 Model capacity
 
 `src/models/egnn.py` defaults to **4 layers / 128 hidden**. EDM's QM9 network is 9
-layers / 256 hidden, roughly an order of magnitude more parameters in the
-message-passing stack. Precision of local geometry is exactly the kind of thing that
-scales with depth and width.
+layers / 256 hidden. Measured parameter counts at `max_atoms=29`:
+
+| Capacity | Parameters |
+| --- | --- |
+| 4 layers / 128 hidden (baseline) | 1.06 M |
+| 6 layers / 192 hidden | 3.40 M |
+| 9 layers / 256 hidden (EDM-sized) | 8.79 M |
+
+So the baseline is 8.3× smaller than the EDM-sized network. Precision of local geometry
+is exactly the kind of thing that scales with depth and width.
 
 The size was hard-coded at the call site in both training scripts, so it could not be
 varied without editing source. It is now a CLI setting:
@@ -250,6 +257,17 @@ varied without editing source. It is now a CLI setting:
   existing recipe, checkpoint and test is unaffected.
 - Both scripts print the layer count, width and parameter count at startup, and the
   joint script records `model_parameter_count` in `run_metadata`.
+- Every checkpoint already stored `model_config`; `scripts/evaluate_joint.py` now also
+  prints the capacity it loaded and copies it into the report as
+  `checkpoint_model_config` and `checkpoint_model_parameter_count`, so a results JSON
+  states the architecture that produced it. Verifying which capacity a run used:
+
+  ```
+  PYTHONPATH=src:src/data:src/data/batching .venv/bin/python -c "
+  from training.trainer import read_checkpoint
+  c = read_checkpoint('checkpoints/joint/<NAME>/best.pt')
+  print({k: c['model_config'][k] for k in ('num_layers', 'hidden_dim')}, c['global_step'])"
+  ```
 - `src/training/trainer.py` now refuses a resume whose `model_config` differs, naming
   the field that moved. Without it, a capacity change was only caught later by the
   state-dict load, as a tensor-shape error that does not say which setting changed —

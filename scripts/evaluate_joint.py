@@ -370,6 +370,9 @@ def main() -> None:
 
     model, metadata = _load_model(args.checkpoint, JOINT_OBJECTIVE, args.device)
     model_config = model.config
+    print(f"Joint checkpoint: {model_config.num_layers} layers, hidden {model_config.hidden_dim}, "
+          f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters, "
+          f"step {metadata.get('global_step')}", flush=True)
     gumbel = GumbelPathConfig(**metadata["gumbel_path_config"])
     sigma = float(metadata["coordinate_path_config"]["sigma_coord"])
     coordinate_model, coordinate_metadata = None, None
@@ -378,6 +381,20 @@ def main() -> None:
                                                             args.device)
         if float(coordinate_metadata["coordinate_path_config"]["sigma_coord"]) != sigma:
             raise ValueError("coordinate-only checkpoint uses a different sigma_coord")
+        # A capacity or budget mismatch does not invalidate the run, but it does
+        # mean "coord_coordinate_only" is no longer a matched comparison, so say so
+        # rather than let the number be read as one.
+        coordinate_model_config = coordinate_metadata.get("model_config") or {}
+        capacity = {key: getattr(model_config, key) for key in ("num_layers", "hidden_dim")}
+        other = {key: coordinate_model_config.get(key) for key in ("num_layers", "hidden_dim")}
+        if coordinate_model_config and other != capacity:
+            print(f"WARNING: capacity mismatch -- joint {capacity} vs coordinate-only {other}. "
+                  "The coordinate comparison is NOT matched; train a coordinate-only baseline at "
+                  "this capacity for a paired number.", flush=True)
+        joint_steps, other_steps = metadata.get("global_step"), coordinate_metadata.get("global_step")
+        if joint_steps != other_steps:
+            print(f"WARNING: budget mismatch -- joint at step {joint_steps} vs coordinate-only at "
+                  f"{other_steps}. The coordinate comparison is NOT budget-matched.", flush=True)
 
     print("Loading QM9 train/val splits ...", flush=True)
     train = load_qm9_split("train", args.data_dir)
@@ -473,6 +490,10 @@ def main() -> None:
         "checkpoint_best_validation_loss": metadata.get("best_validation_loss"),
         "checkpoint_training_config": metadata.get("training_config"),
         "checkpoint_run_metadata": metadata.get("run_metadata"),
+        # Recorded so a results file states the capacity it was produced at:
+        # num_layers and hidden_dim are swept, so the JSON must be self-describing.
+        "checkpoint_model_config": metadata.get("model_config"),
+        "checkpoint_model_parameter_count": sum(p.numel() for p in model.parameters()),
         "gumbel_path_config": metadata["gumbel_path_config"],
         "loss_weights": metadata.get("loss_weights"),
         "coordinate_checkpoint": str(args.coordinate_checkpoint) if args.coordinate_checkpoint else None,
