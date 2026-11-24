@@ -1,9 +1,16 @@
-"""Training and checkpoint utilities for the coordinate-only QM9 baseline.
+"""Training and checkpoint utilities shared by every phase's objective.
 
-The trainer deliberately reads only ``coords``, ``atom_mask``, ``pair_mask``
-and ``atom_counts`` from a batch.  The current shared EGNN API also requires
-atom/bond feature tensors; this baseline supplies zero tensors for those
-arguments.  They carry no ground-truth atom, charge, or bond information.
+The loop, optimizer/scheduler handling, validation, checkpointing and resume
+are objective-agnostic.  What a phase trains is a :mod:`training.objectives`
+object: it prepares a batch, draws its path randomness from named RNG
+streams, and returns a :class:`training.losses.LossReport`.
+
+* :func:`fit_coordinate_flow` trains the Phase 2 coordinate-only baseline.
+  It reads only ``coords``, ``atom_mask``, ``pair_mask`` and ``atom_counts``
+  and supplies zero categorical placeholders, exactly as before objectives
+  existed (same RNG order, same checkpoint fields).
+* :func:`fit_joint_flow` trains Phase 4: coordinates and atom types from one
+  EGNN at a shared time, with separate ``coordinate`` and ``gumbel`` streams.
 """
 
 from __future__ import annotations
@@ -22,17 +29,30 @@ from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
 try:
-    from ..flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig
-    from ..models.molecular_generator import ModelState
-    from .losses import coordinate_velocity_loss
+    from ..flows.categorical.gumbel_flow import GumbelPathConfig
+    from ..flows.coordinate_flow import CoordinatePathConfig
+    from .losses import LossWeights
+    from .objectives import (
+        CoordinateObjective,
+        JointCoordinateAtomObjective,
+        TrainingObjective,
+        coordinate_only_model_state,
+    )
 except ImportError:  # Support the project's historical top-level import layout.
-    from flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig
-    from models.molecular_generator import ModelState
-    from training.losses import coordinate_velocity_loss
+    from flows.categorical.gumbel_flow import GumbelPathConfig
+    from flows.coordinate_flow import CoordinatePathConfig
+    from training.losses import LossWeights
+    from training.objectives import (
+        CoordinateObjective,
+        JointCoordinateAtomObjective,
+        TrainingObjective,
+        coordinate_only_model_state,
+    )
 
 
 DEFAULT_BUCKET_SIZES = (8, 16, 24, 29)
 CHECKPOINT_FORMAT_VERSION = 1
+GENERATOR_DEVICE_TYPES = frozenset({"cpu", "cuda", "mps"})
 
 
 
@@ -42,11 +62,15 @@ CHECKPOINT_FORMAT_VERSION = 1
 
 @dataclass(frozen=True)
 class TrainingConfig:
-    """Serializable settings for the first coordinate-flow training run.
+    """Serializable settings for a flow-matching training run.
 
     Exactly one of ``epochs`` and ``max_optimizer_steps`` controls the run.
     The starter values mirror the project's reproducibility plan; they are not
     tuned hyperparameters.
+
+    Path randomness uses named streams with independent seeds: ``coordinate``
+    (training time, then coordinate noise) and ``gumbel`` (categorical path
+    noise).  Validation reseeds its own pair of streams every epoch.
     """
 
     epochs: int | None = 100
@@ -67,6 +91,8 @@ class TrainingConfig:
     coordinate_augmentation_seed: int | None = None
     coordinate_seed: int | None = None
     validation_seed: int | None = None
+    gumbel_seed: int | None = None
+    validation_gumbel_seed: int | None = None
 
     def __post_init__(self) -> None:
         if (self.epochs is None) == (self.max_optimizer_steps is None):
@@ -117,9 +143,15 @@ class TrainingConfig:
             self.coordinate_augmentation_seed,
             self.coordinate_seed,
             self.validation_seed,
+            self.gumbel_seed,
+            self.validation_gumbel_seed,
         )
         if any(seed is not None and (not isinstance(seed, int) or isinstance(seed, bool) or seed < 0) for seed in seeds):
             raise ValueError("seeds must be non-negative integers")
+        training = self.training_stream_seeds()
+        validation = self.validation_stream_seeds()
+        if len(set(training.values())) != len(training) or len(set(validation.values())) != len(validation):
+            raise ValueError("path RNG streams must have distinct seeds, or their noise would be correlated")
 
     @property
     def resolved_data_order_seed(self) -> int:
@@ -138,6 +170,24 @@ class TrainingConfig:
         """A validation RNG seed independent from the training path RNG."""
         return self.validation_seed if self.validation_seed is not None else self.seed + 1_000_003
 
+    @property
+    def resolved_gumbel_seed(self) -> int:
+        """Training Gumbel-noise stream of the categorical path."""
+        return self.gumbel_seed if self.gumbel_seed is not None else self.seed + 401
+
+    @property
+    def resolved_validation_gumbel_seed(self) -> int:
+        """Fixed validation Gumbel-noise stream, reused every epoch."""
+        if self.validation_gumbel_seed is not None:
+            return self.validation_gumbel_seed
+        return self.resolved_validation_seed + 503
+
+    def training_stream_seeds(self) -> dict[str, int]:
+        return {"coordinate": self.resolved_coordinate_seed, "gumbel": self.resolved_gumbel_seed}
+
+    def validation_stream_seeds(self) -> dict[str, int]:
+        return {"coordinate": self.resolved_validation_seed, "gumbel": self.resolved_validation_gumbel_seed}
+
     def to_dict(self) -> dict[str, Any]:
         """Return a plain, checkpoint-friendly configuration mapping."""
         result = asdict(self)
@@ -145,6 +195,8 @@ class TrainingConfig:
         result["coordinate_augmentation_seed"] = self.resolved_coordinate_augmentation_seed
         result["coordinate_seed"] = self.resolved_coordinate_seed
         result["validation_seed"] = self.resolved_validation_seed
+        result["gumbel_seed"] = self.resolved_gumbel_seed
+        result["validation_gumbel_seed"] = self.resolved_validation_gumbel_seed
         return result
 
 
@@ -163,103 +215,22 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def coordinate_only_model_state(
-    model: nn.Module,
-    coords: torch.Tensor,
-    atom_mask: torch.Tensor,
-    atom_counts: torch.Tensor,
-    pair_mask: torch.Tensor | None = None,
-) -> ModelState:
-    """Build the shared EGNN input with no ground-truth categorical labels.
-
-    The zero-valued feature placeholders exist only because the current joint
-    EGNN forward signature requires their shapes.  The model sees coordinates,
-    time (passed separately), masks, and atom counts as informative inputs.
-    """
-    if coords.ndim != 3 or coords.shape[-1] != 3:
-        raise ValueError("coords must have shape [B,N,3]")
-    batch_size, n_atoms, _ = coords.shape
-    if atom_mask.shape != (batch_size, n_atoms) or atom_mask.dtype != torch.bool:
-        raise ValueError("atom_mask must be bool with shape [B,N]")
-    if atom_counts.shape != (batch_size,):
-        raise ValueError("atom_counts must have shape [B]")
-    if not torch.equal(atom_mask.sum(dim=1, dtype=atom_counts.dtype), atom_counts):
-        raise ValueError("atom_counts must equal atom_mask.sum(dim=1)")
-    if atom_counts.device != coords.device or atom_mask.device != coords.device:
-        raise ValueError("coords, atom_mask, and atom_counts must be on the same device")
-
-    if pair_mask is None:
-        pair_mask = atom_mask[:, :, None] & atom_mask[:, None, :]
-        diagonal = torch.eye(n_atoms, dtype=torch.bool, device=coords.device)[None, :, :]
-        pair_mask = pair_mask & ~diagonal
-    if pair_mask.shape != (batch_size, n_atoms, n_atoms) or pair_mask.dtype != torch.bool:
-        raise ValueError("pair_mask must be bool with shape [B,N,N]")
-    if pair_mask.device != coords.device:
-        raise ValueError("pair_mask and coords must be on the same device")
-
-    config = getattr(model, "config", None)
-    atom_dim = int(getattr(config, "atom_feature_dim", 5))
-    bond_dim = int(getattr(config, "bond_feature_dim", 5))
-    atom_features = coords.new_zeros((batch_size, n_atoms, atom_dim))
-    bond_features = coords.new_zeros((batch_size, n_atoms, n_atoms, bond_dim))
-    return ModelState(
-        coords=coords,
-        atom_features=atom_features,
-        charge_features=None,
-        bond_features=bond_features,
-        atom_mask=atom_mask,
-        atom_counts=atom_counts,
-        pair_mask=pair_mask,
-    )
-
-
 # --------------------------------------------
 # Internal functions
 # --------------------------------------------
 
 def _device_generator(device: torch.device, seed: int) -> torch.Generator:
-    if device.type not in {"cpu", "cuda"}:
-        raise ValueError("coordinate-flow RNG currently supports CPU and CUDA devices")
+    if device.type not in GENERATOR_DEVICE_TYPES:
+        raise ValueError(f"path RNG supports devices {sorted(GENERATOR_DEVICE_TYPES)}, got {device.type!r}")
     return torch.Generator(device=device).manual_seed(seed)
 
 
-# Move tensors to the correct device and extracting the relevant data
-def _prepare_batch(
-    batch: Mapping[str, Any], device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Move only coordinate and structural conditioning fields off a batch."""
-    required = ("coords", "atom_mask", "atom_counts")
-    missing = [name for name in required if name not in batch]
+def _stream_generators(objective: TrainingObjective, device: torch.device,
+                       seeds: Mapping[str, int]) -> dict[str, torch.Generator]:
+    missing = [name for name in objective.streams if name not in seeds]
     if missing:
-        raise ValueError(f"batch is missing required fields: {', '.join(missing)}")
-    coords = batch["coords"].to(device=device, dtype=torch.float32)
-    atom_mask = batch["atom_mask"].to(device=device, dtype=torch.bool)
-    atom_counts = batch["atom_counts"].to(device=device, dtype=torch.long)
-    pair_mask_value = batch.get("pair_mask")
-    pair_mask = None if pair_mask_value is None else pair_mask_value.to(device=device, dtype=torch.bool)
-    if coords.ndim != 3 or coords.shape[-1] != 3:
-        raise ValueError("batch coords must have shape [B,N,3]")
-    if atom_mask.shape != coords.shape[:2] or atom_counts.shape != (coords.shape[0],):
-        raise ValueError("batch atom_mask/atom_counts do not match coords")
-    if not bool(torch.isfinite(coords).all()):
-        raise ValueError("batch coordinates contain non-finite values")
-    return coords, atom_mask, atom_counts, pair_mask
-
-
-def _coordinate_prediction(
-    model: nn.Module,
-    coords_t: torch.Tensor,
-    time: torch.Tensor,
-    atom_mask: torch.Tensor,
-    atom_counts: torch.Tensor,
-    pair_mask: torch.Tensor | None,
-) -> torch.Tensor:
-    state = coordinate_only_model_state(model, coords_t, atom_mask, atom_counts, pair_mask)
-    prediction = model(state, time)
-    velocity = getattr(prediction, "coord_velocity", None)
-    if velocity is None:
-        raise TypeError("model output must expose coord_velocity")
-    return velocity
+        raise ValueError(f"no seed configured for RNG stream(s): {', '.join(missing)}")
+    return {name: _device_generator(device, seeds[name]) for name in objective.streams}
 
 
 # generator that groups batches from a DataLoader into lists of batches
@@ -292,15 +263,17 @@ def _make_scheduler(optimizer: Optimizer, total_steps: int, config: TrainingConf
 
 
 def _capture_rng_state(
-    generator: torch.Generator, data_loader_generator: torch.Generator | None = None
+    generators: Mapping[str, torch.Generator], data_loader_generator: torch.Generator | None = None
 ) -> dict[str, Any]:
+    """Global RNG states plus one ``<stream>_generator`` entry per path stream."""
     state = {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
         "torch": torch.get_rng_state(),
         "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
-        "coordinate_generator": generator.get_state(),
     }
+    for name, generator in generators.items():
+        state[f"{name}_generator"] = generator.get_state()
     if data_loader_generator is not None:
         state["data_loader_generator"] = data_loader_generator.get_state()
     return state
@@ -308,7 +281,7 @@ def _capture_rng_state(
 
 def _restore_rng_state(
     state: Mapping[str, Any],
-    generator: torch.Generator,
+    generators: Mapping[str, torch.Generator],
     data_loader_generator: torch.Generator | None = None,
 ) -> None:
     if "python" in state:
@@ -321,8 +294,11 @@ def _restore_rng_state(
     if cuda_state is not None and torch.cuda.is_available():
         if len(cuda_state) == torch.cuda.device_count():
             torch.cuda.set_rng_state_all([value.cpu() for value in cuda_state])
-    if "coordinate_generator" in state:
-        generator.set_state(state["coordinate_generator"].cpu())
+    for name, generator in generators.items():
+        key = f"{name}_generator"
+        if key not in state:
+            raise ValueError(f"checkpoint has no RNG state for stream {name!r}")
+        generator.set_state(state[key].cpu())
     if data_loader_generator is not None and "data_loader_generator" in state:
         data_loader_generator.set_state(state["data_loader_generator"].cpu())
 
@@ -338,6 +314,21 @@ def _model_config(model: nn.Module) -> dict[str, Any]:
     return dict(vars(config))
 
 
+def _check_resume_objective(checkpoint: Mapping[str, Any], objective: TrainingObjective) -> None:
+    """Refuse to resume a run under a different objective or path configuration."""
+    for key, value in objective.metadata().items():
+        if key in ("loss_reduction", "time_sampling", "rng_streams", "model_inputs", "categorical_inputs"):
+            continue  # descriptive text, not configuration
+        if checkpoint.get(key) != value:
+            raise ValueError(
+                f"cannot resume: checkpoint {key}={checkpoint.get(key)!r} differs from this run's {value!r}"
+            )
+
+
+def _format_terms(values: Mapping[str, Any], terms: Iterable[str]) -> str:
+    return " ".join(f"{name}={float(values[name]):.6f}" for name in terms)
+
+
 # --------------------------------------------
 # Training Steps
 # --------------------------------------------
@@ -348,8 +339,8 @@ def train_epoch(
     optimizer: Optimizer,
     *,
     device: torch.device | str,
-    flow: CoordinateFlow | None = None,
-    generator: torch.Generator | None = None,
+    objective: TrainingObjective,
+    generators: Mapping[str, torch.Generator],
     gradient_accumulation_steps: int = 1, # disabled gradient accumulation
     gradient_clip_norm: float | None = 1.0,
     scheduler: Any | None = None,
@@ -358,9 +349,11 @@ def train_epoch(
     log_interval: int = 0,
     epoch: int | None = None,
 ) -> dict[str, float | int]:
-    """Train one pass over a batch loader using only the coordinate objective.
+    """Train one pass over a batch loader with ``objective``.
 
-    Set ``log_interval`` to zero to disable optimizer-step loss messages.
+    Returns the molecule-weighted mean of every loss term and of ``total``,
+    plus molecule/atom counts and the number of optimizer steps.  Set
+    ``log_interval`` to zero to disable optimizer-step loss messages.
     """
     device = torch.device(device)
     if gradient_accumulation_steps < 1:
@@ -371,90 +364,76 @@ def train_epoch(
         raise ValueError("skip_optimizer_steps must be non-negative")
     if log_interval < 0:
         raise ValueError("log_interval must be non-negative")
-    if generator is None:
-        generator = _device_generator(device, 0)
-    flow = flow or CoordinateFlow()
-    
+    missing = [name for name in objective.streams if name not in generators]
+    if missing:
+        raise ValueError(f"missing RNG stream(s) for objective {objective.name}: {', '.join(missing)}")
+
     # set the model's internal training-mode flag to True
     model.train()
 
-    loss_total = 0.0
+    term_totals = {name: 0.0 for name in (*objective.terms, "total")}
     molecule_total = 0
     valid_atom_total = 0
     optimizer_steps = 0
-    
+
     # If gradient accumulation enabled, it process each micro-batch separately, but accumulate gradients from all the groups
     # before performing a single parameter update.
     # This allows to simulate a larger batch size without having to keep all B molecules in memory simultaneously.
     for group_index, group in enumerate(_batch_groups(loader, gradient_accumulation_steps)):
         # On a mid-epoch resume, recreate deterministic batch order from the
         # sampler epoch and skip completed optimizer groups without consuming
-        # the coordinate-path RNG stream a second time.
+        # the path RNG streams a second time.
         if group_index < skip_optimizer_steps:
             continue
-        
-        # prepare each micro-batch group inside the batch. Return a list containing each micro-batch tuple 
-        prepared = [_prepare_batch(batch, device) for batch in group]
-        
+
+        # prepare each micro-batch of the group on the training device
+        prepared = [objective.prepare_batch(batch, device) for batch in group]
+
         # compute number of molecules in whole batch
-        group_molecules = sum(coords.shape[0] for coords, _, _, _ in prepared)
-        
+        group_molecules = sum(batch.size for batch in prepared)
+
         # clear gradients of the previous run for the batch (not micro-batch)
         optimizer.zero_grad(set_to_none=True)
-        
+
         # total loss computation for gradient accumulation
         group_loss_total = 0.0
 
         # for each micro-batch group
-        for coords, atom_mask, atom_counts, pair_mask in prepared:
-            # micro-batch size
-            batch_size = coords.shape[0]
-            
-            # sample a time variable from uniform distribution for each molecule in the micro-batch
-            time = torch.rand((batch_size,), device=device, dtype=coords.dtype, generator=generator)
-            
-            # sample noise for the molecules
-            noise = flow.sample_noise(atom_mask, dtype=coords.dtype, generator=generator)
-            
-            # interpolate along the flow path
-            coords_t = flow.interpolate(noise, coords, time, atom_mask)
-            
-            # construct the target velocity to predict
-            target = flow.target_velocity(noise, coords, atom_mask)
-            
-            # predict (forward pass of the model)
-            predicted = _coordinate_prediction(model, coords_t, time, atom_mask, atom_counts, pair_mask)
-            
-            # mse velocity loss computation
-            loss = coordinate_velocity_loss(predicted, target, atom_mask)
-            if not bool(torch.isfinite(loss)):
-                raise FloatingPointError("non-finite coordinate velocity loss")
-            
+        for batch in prepared:
+            batch_size = batch.size
+
+            # sample the path(s), predict (forward pass) and score
+            report = objective.loss(model, batch, generators)
+            values = report.as_floats()
+            if not all(math.isfinite(value) for value in values.values()):
+                raise FloatingPointError(f"non-finite training loss: {values}")
+
             # weight and scale loss for the micro-batch and compute gradients
-            (loss * (batch_size / group_molecules)).backward()
-            
-            # total loss update with the weighted value added
-            loss_total += float(loss.detach()) * batch_size
-            
+            (report.total * (batch_size / group_molecules)).backward()
+
+            # molecule-weighted running totals of every term
+            for name in term_totals:
+                term_totals[name] += values[name] * batch_size
+
             # logging info update
-            group_loss_total += float(loss.detach()) * batch_size
+            group_loss_total += values["total"] * batch_size
             molecule_total += batch_size
-            valid_atom_total += int(atom_mask.sum())
+            valid_atom_total += report.valid_atoms
 
         # Gradient clipping limits the magnitude of the accumulated gradients
         if gradient_clip_norm is not None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), gradient_clip_norm)
-        
+
         # egnn parameters update
         optimizer.step()
-        
+
         # update learning-rate scheduler
         if scheduler is not None:
             scheduler.step()
-            
+
         # count optimizer steps
         optimizer_steps += 1
-        
+
         # logging
         if log_interval and optimizer_steps % log_interval == 0:
             epoch_label = f"epoch={epoch + 1} " if epoch is not None else ""
@@ -467,75 +446,70 @@ def train_epoch(
             break
 
     # return training statistics
-    return {
-        "coord": loss_total / max(molecule_total, 1),
-        "total": loss_total / max(molecule_total, 1),
-        "molecules": molecule_total,
-        "valid_atoms": valid_atom_total,
-        "optimizer_steps": optimizer_steps,
+    result: dict[str, float | int] = {
+        name: total / max(molecule_total, 1) for name, total in term_totals.items()
     }
+    result.update(
+        molecules=molecule_total,
+        valid_atoms=valid_atom_total,
+        optimizer_steps=optimizer_steps,
+    )
+    return result
 
 
 # --------------------------------------------
 # Validation Steps: no gradient accumulation, no backward pass, no optimizer update, no scheduler update.
 # --------------------------------------------
 
-# evaluates how well the model predicts coordinate velocities on validation molecules, without updating its parameters.
+# evaluates the objective on validation molecules, without updating parameters.
 @torch.no_grad()
 def validate_epoch(
     model: nn.Module,
     loader: Iterable[Mapping[str, Any]],
     *,
     device: torch.device | str,
-    flow: CoordinateFlow | None = None,
-    seed: int = 1_000_003,
+    objective: TrainingObjective,
+    seeds: Mapping[str, int],
 ) -> dict[str, float | int]:
-    """Evaluate with fixed time/noise randomness, repeatable across epochs."""
+    """Evaluate with fixed time/path randomness, repeatable across epochs.
+
+    Every call recreates the objective's path streams from ``seeds``, so the
+    same validation molecules always see the same times and noise.
+    """
     device = torch.device(device)
-    flow = flow or CoordinateFlow()
-    generator = _device_generator(device, seed)
-    
+    generators = _stream_generators(objective, device, seeds)
+
     # Saves whether the model was in training mode before validation started.
     was_training = model.training
     # Switch to evaluation mode (does not disable gradient computation, that's why we use also @torch.no_grad())
     model.eval()
-    
-    loss_total = 0.0
+
+    term_totals = {name: 0.0 for name in (*objective.terms, "total")}
     molecule_total = 0
     valid_atom_total = 0
     try:
         # Iterate over the validation DataLoader (no _batch_groups here because validation doesn't need gradient accumulation)
         for batch in loader:
-            coords, atom_mask, atom_counts, pair_mask = _prepare_batch(batch, device)
-            batch_size = coords.shape[0]
-            time = torch.rand((batch_size,), device=device, dtype=coords.dtype, generator=generator)
-            noise = flow.sample_noise(atom_mask, dtype=coords.dtype, generator=generator)
-            coords_t = flow.interpolate(noise, coords, time, atom_mask)
-            target = flow.target_velocity(noise, coords, atom_mask)
-            predicted = _coordinate_prediction(model, coords_t, time, atom_mask, atom_counts, pair_mask)
-            loss = coordinate_velocity_loss(predicted, target, atom_mask)
-            if not bool(torch.isfinite(loss)):
-                raise FloatingPointError("non-finite coordinate validation loss")
-            loss_total += float(loss) * batch_size
-            molecule_total += batch_size
-            valid_atom_total += int(atom_mask.sum())
-    
+            prepared = objective.prepare_batch(batch, device)
+            report = objective.loss(model, prepared, generators)
+            values = report.as_floats()
+            if not all(math.isfinite(value) for value in values.values()):
+                raise FloatingPointError(f"non-finite validation loss: {values}")
+            for name in term_totals:
+                term_totals[name] += values[name] * prepared.size
+            molecule_total += prepared.size
+            valid_atom_total += report.valid_atoms
+
     # restore model past mode (e.g. training after eval)
     finally:
         model.train(was_training)
 
     if molecule_total == 0:
         raise ValueError("validation_loader yielded no molecules")
-    
-    mean_loss = loss_total / molecule_total
-    
-    return {
-        # todo: change total when adding also the other loss compuations
-        "coord": mean_loss,
-        "total": mean_loss,
-        "molecules": molecule_total,
-        "valid_atoms": valid_atom_total,
-    }
+
+    result: dict[str, float | int] = {name: total / molecule_total for name, total in term_totals.items()}
+    result.update(molecules=molecule_total, valid_atoms=valid_atom_total)
+    return result
 
 
 # --------------------------------------------
@@ -549,7 +523,7 @@ def save_checkpoint(
     optimizer: Optimizer,
     scheduler: Any | None,
     config: TrainingConfig,
-    flow: CoordinateFlow,
+    objective: TrainingObjective,
     epoch: int,
     global_step: int,
     best_validation_loss: float,
@@ -558,7 +532,11 @@ def save_checkpoint(
     metrics: Mapping[str, Any] | None = None,
     run_metadata: Mapping[str, Any] | None = None,
 ) -> None:
-    """Write an atomic, resumable checkpoint with resolved run settings."""
+    """Write an atomic, resumable checkpoint with resolved run settings.
+
+    ``objective.metadata()`` contributes the objective name, its path
+    configuration(s), loss weights, and a description of the model inputs.
+    """
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = {
@@ -585,10 +563,7 @@ def save_checkpoint(
         },
         "model_config": _model_config(model),
         "training_config": config.to_dict(),
-        "coordinate_path_config": asdict(flow.config),
-        "objective": "coordinate_velocity_mse",
-        "model_inputs": ["coords", "time", "atom_mask", "pair_mask", "atom_counts"],
-        "categorical_inputs": "zero-valued placeholders; no ground-truth atom/charge/bond labels",
+        **objective.metadata(),
         "epoch": epoch,
         "global_step": global_step,
         "best_validation_loss": best_validation_loss,
@@ -606,6 +581,17 @@ def save_checkpoint(
             temporary.unlink()
 
 
+def read_checkpoint(path: str | Path, map_location: torch.device | str = "cpu") -> dict[str, Any]:
+    """Load a trusted project checkpoint dictionary (it holds RNG tuples, so not weights-only)."""
+    try:
+        checkpoint = torch.load(path, map_location=map_location, weights_only=False)
+    except TypeError:  # PyTorch releases before the weights_only argument.
+        checkpoint = torch.load(path, map_location=map_location)
+    if checkpoint.get("format_version") != CHECKPOINT_FORMAT_VERSION:
+        raise ValueError(f"unsupported checkpoint format: {checkpoint.get('format_version')!r}")
+    return checkpoint
+
+
 def load_checkpoint(
     path: str | Path,
     *,
@@ -617,12 +603,7 @@ def load_checkpoint(
     """Restore model and optional optimizer/scheduler state from a checkpoint."""
     # Checkpoints are generated by this trainer and contain Python/NumPy RNG
     # tuples, so they must be loaded in trusted local training workflows.
-    try:
-        checkpoint = torch.load(path, map_location=map_location, weights_only=False)
-    except TypeError:  # PyTorch releases before the weights_only argument.
-        checkpoint = torch.load(path, map_location=map_location)
-    if checkpoint.get("format_version") != CHECKPOINT_FORMAT_VERSION:
-        raise ValueError(f"unsupported checkpoint format: {checkpoint.get('format_version')!r}")
+    checkpoint = read_checkpoint(path, map_location)
     model.load_state_dict(checkpoint["model_state_dict"])
     if optimizer is not None:
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
@@ -632,14 +613,15 @@ def load_checkpoint(
 
 
 # --------------------------------------------
-# Coordinate Flow Matching Interface/Orchestrator
+# Flow Matching Interface/Orchestrator
 # --------------------------------------------
 
-def fit_coordinate_flow(
+def fit(
     model: nn.Module,
     train_loader: Iterable[Mapping[str, Any]],
     validation_loader: Iterable[Mapping[str, Any]] | None,
     config: TrainingConfig,
+    objective: TrainingObjective,
     *,
     device: torch.device | str | None = None,
     checkpoint_dir: str | Path | None = None,
@@ -648,39 +630,36 @@ def fit_coordinate_flow(
     run_metadata: Mapping[str, Any] | None = None,
     log_interval: int = 10,
 ) -> list[dict[str, Any]]:
-    """Run coordinate-only flow matching, validation, and checkpointing.
+    """Run flow-matching training, validation, and checkpointing for ``objective``.
 
     ``train_loader`` and ``validation_loader`` should yield the project's
     collated QM9 batch dictionaries.  Training bucket samplers with
     ``set_epoch`` are advanced once per epoch.  Validation recreates its RNG
-    from the same seed on every epoch, so checkpoint comparisons use identical
-    path samples. Losses are printed every ``log_interval`` completed epochs;
-    optimizer-step logging is disabled for this fit loop.
+    streams from the same seeds on every epoch, so checkpoint comparisons use
+    identical path samples.  Losses are printed every ``log_interval``
+    completed epochs; optimizer-step logging is disabled for this fit loop.
     """
     if log_interval < 1:
         raise ValueError("log_interval must be positive")
     if device is None:
         device = next(model.parameters()).device
-        
+
     device = torch.device(device)
     model.to(device)
-    
+
     if not hasattr(train_loader, "__len__"):
         raise ValueError("train_loader must have a stable length for learning-rate scheduling")
-    
+
     loader_batches = len(train_loader)  # type: ignore[arg-type]
     if loader_batches < 1:
         raise ValueError("train_loader must contain at least one batch")
-    
+
     # Calculate optimizer steps per epoch with upper ceiling if the loader_batches % gradient_accumulation_steps != 0
     steps_per_epoch = math.ceil(loader_batches / config.gradient_accumulation_steps)
-    
+
     # either step or epoch based training
     total_steps = config.max_optimizer_steps or (config.epochs * steps_per_epoch)  # type: ignore[operator]
-    
-    # instantiates the flow object using the path configuration.
-    flow = CoordinateFlow(CoordinatePathConfig(sigma_coord=config.sigma_coord))
-    
+
     # optimizer init
     optimizer = optimizer or AdamW(
         # exclude freezed layers parameters from the optimizer
@@ -688,17 +667,19 @@ def fit_coordinate_flow(
         lr=config.learning_rate,
         weight_decay=config.weight_decay,
     )
-    
+
     # scheduler init
     scheduler = _make_scheduler(optimizer, total_steps, config)
-    
-    # Initialize the random-number generators
-    coordinate_generator = _device_generator(device, config.resolved_coordinate_seed)
+
+    # Initialize the random-number generators of the objective's path streams
+    training_seeds = config.training_stream_seeds()
+    validation_seeds = config.validation_stream_seeds()
+    generators = _stream_generators(objective, device, training_seeds)
     data_loader_generator = getattr(train_loader, "generator", None)
     if data_loader_generator is not None and not isinstance(data_loader_generator, torch.Generator):
         data_loader_generator = None
-    
-    
+
+
     start_epoch = 0
     resume_group = 0
     global_step = 0
@@ -710,10 +691,12 @@ def fit_coordinate_flow(
     if resume_from is None:
         # Fresh run: initialize the global randomness
         seed_everything(config.seed)
-        # Keep the path RNG independent from model/dropout and data-order RNGs.
-        coordinate_generator.manual_seed(config.resolved_coordinate_seed)
+        # Keep the path RNGs independent from model/dropout and data-order RNGs.
+        for name, generator in generators.items():
+            generator.manual_seed(training_seeds[name])
     else:
         # resume from a checkpoint
+        _check_resume_objective(read_checkpoint(resume_from, "cpu"), objective)
         checkpoint = load_checkpoint(
             resume_from,
             model=model,
@@ -728,13 +711,13 @@ def fit_coordinate_flow(
         resume_group = int(cursor.get("next_group", 0))
         rng_state = checkpoint.get("rng_state")
         if rng_state:
-            _restore_rng_state(rng_state, coordinate_generator, data_loader_generator)
+            _restore_rng_state(rng_state, generators, data_loader_generator)
 
     # Check whether the training budget has already been reached in the checkpoint
     if config.max_optimizer_steps is not None and global_step >= config.max_optimizer_steps:
         return history
 
-    # Require validation if checkpointing is enabled 
+    # Require validation if checkpointing is enabled
     # It doesn't allow checkpointing only the latest model while omitting validation.
     # Because the function saves:
     # - last.pt: the latest checkpoint.
@@ -745,7 +728,7 @@ def fit_coordinate_flow(
     # stop = True if optimizer step limit is reached
     stop = False
     epoch_index = start_epoch
-    
+
     # either epochs limit is configured or max_optimizer_steps
     # NOTE: is epoch-oriented on the outside, but it can enforce an optimizer-step budget that interrupts an epoch.
     # The training function can stop in the middle of an epoch.
@@ -761,8 +744,8 @@ def fit_coordinate_flow(
             train_loader,
             optimizer,
             device=device,
-            flow=flow,
-            generator=coordinate_generator,
+            objective=objective,
+            generators=generators,
             gradient_accumulation_steps=config.gradient_accumulation_steps,
             gradient_clip_norm=config.gradient_clip_norm,
             scheduler=scheduler,
@@ -778,17 +761,17 @@ def fit_coordinate_flow(
         )
         # added the number of optimizer updates it performed to the cumulative global step.
         global_step += int(epoch_train["optimizer_steps"])
-        
-        
+
+
         epoch_completed = int(epoch_train["molecules"]) > 0 and (
             config.max_optimizer_steps is None or global_step < config.max_optimizer_steps
         )
-        
+
         # This calculates the optimizer group at which the next continuation would start.
         # This cursor is relative to the optimizer groups in the current epoch, not a global optimizer-step counter.
         processed_groups = int(epoch_train["optimizer_steps"])
         next_group = resume_group + processed_groups
-        
+
         # Handle reaching the optimizer-step limit
         if config.max_optimizer_steps is not None and global_step >= config.max_optimizer_steps:
             epoch_completed = next_group >= steps_per_epoch
@@ -801,10 +784,10 @@ def fit_coordinate_flow(
                 model,
                 validation_loader,
                 device=device,
-                flow=flow,
-                seed=config.resolved_validation_seed,
+                objective=objective,
+                seeds=validation_seeds,
             )
-        
+
         # Dictionary summarizing the current training iteration
         record: dict[str, Any] = {
             "epoch": epoch_index,
@@ -824,12 +807,16 @@ def fit_coordinate_flow(
                 if validation_metrics is not None
                 else "n/a"
             )
-            print(
+            line = (
                 f"epoch={epoch_index + 1} "
                 f"train_loss={float(epoch_train['total']):.6f} "
-                f"validation_loss={validation_loss}",
-                flush=True, # The log is flushed immediately.
+                f"validation_loss={validation_loss}"
             )
+            if len(objective.terms) > 1:
+                line += f" | train {_format_terms(epoch_train, objective.terms)}"
+                if validation_metrics is not None:
+                    line += f" | validation {_format_terms(validation_metrics, objective.terms)}"
+            print(line, flush=True) # The log is flushed immediately.
 
         # checks whether the validation loss is lower than the best loss seen so far.
         improved = validation_metrics is not None and float(validation_metrics["total"]) < best_validation_loss
@@ -848,11 +835,11 @@ def fit_coordinate_flow(
                 "optimizer": optimizer,
                 "scheduler": scheduler,
                 "config": config,
-                "flow": flow,
+                "objective": objective,
                 "epoch": epoch_index,
                 "global_step": global_step,
                 "best_validation_loss": best_validation_loss,
-                "rng_state": _capture_rng_state(coordinate_generator, data_loader_generator),
+                "rng_state": _capture_rng_state(generators, data_loader_generator),
                 "cursor": cursor,
                 "metrics": record,
                 "run_metadata": run_metadata,
@@ -864,7 +851,7 @@ def fit_coordinate_flow(
         # Stop the training loop if the budget was reached
         if stop:
             break
-        
+
         # Handle incomplete epochs
         if not epoch_completed:
             # If no optimizer updates were performed, the function raises an error.
@@ -872,7 +859,7 @@ def fit_coordinate_flow(
                 raise RuntimeError("train_loader yielded no batches")
             # The only incomplete-epoch case is a reached optimizer-step cap through the epoch execution
             break
-            
+
         # advance to new epoch
         epoch_index += 1
         # Resets the resume position because the next epoch starts from its first optimizer group
@@ -881,11 +868,47 @@ def fit_coordinate_flow(
     return history
 
 
+def fit_coordinate_flow(
+    model: nn.Module,
+    train_loader: Iterable[Mapping[str, Any]],
+    validation_loader: Iterable[Mapping[str, Any]] | None,
+    config: TrainingConfig,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Phase 2: coordinate-only flow matching (see :func:`fit` for arguments)."""
+    objective = CoordinateObjective(CoordinatePathConfig(sigma_coord=config.sigma_coord))
+    return fit(model, train_loader, validation_loader, config, objective, **kwargs)
+
+
+def fit_joint_flow(
+    model: nn.Module,
+    train_loader: Iterable[Mapping[str, Any]],
+    validation_loader: Iterable[Mapping[str, Any]] | None,
+    config: TrainingConfig,
+    *,
+    gumbel_config: GumbelPathConfig | None = None,
+    loss_weights: LossWeights | None = None,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Phase 4: joint coordinate and atom-type flow matching (see :func:`fit`).
+
+    The coordinate path uses ``config.sigma_coord``; ``gumbel_config`` and
+    ``loss_weights`` are stored in every checkpoint.
+    """
+    objective = JointCoordinateAtomObjective(
+        CoordinatePathConfig(sigma_coord=config.sigma_coord), gumbel_config, loss_weights
+    )
+    return fit(model, train_loader, validation_loader, config, objective, **kwargs)
+
+
 __all__ = [
     "TrainingConfig",
     "coordinate_only_model_state",
+    "fit",
     "fit_coordinate_flow",
+    "fit_joint_flow",
     "load_checkpoint",
+    "read_checkpoint",
     "save_checkpoint",
     "seed_everything",
     "train_epoch",

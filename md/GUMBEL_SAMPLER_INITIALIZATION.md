@@ -213,9 +213,16 @@ seed reproducibility, the collapse contrast, and the near-constant-denoiser case
    unnecessary; if not, the fallback is already measured. Note the replicator argument
    above: a collapse there should be diagnosed against the EGNN head's sensitivity to
    coordinate context, not against the start alone.
+   **Status (2026-11-24):** tooling in place. `sample_molecules` runs both starts on identical
+   counts and coordinate prior noise, and `scripts/evaluate_joint.py` reports the paired result.
+   The measurement is pending the cluster run; see
+   [`PHASE4_JOINT_EVALUATION.md`](PHASE4_JOINT_EVALUATION.md).
 3. **Report the endpoint-margin distribution, not just the mean**, and count near-ties
    where `argmax` is decided below a declared tolerance. The sampler currently returns
    per-variable margins but only summary statistics are recorded.
+   **Status:** `evaluation/categorical_metrics.margin_summary` reports quantiles, the
+   minimum and near-ties below a declared tolerance (default `1e-3`) for atom types in
+   Phase 4; Phase 6 should reuse it for charges and bonds.
 4. **`outputs/` is gitignored** (`.gitignore:44`), so the JSON this file cites is not
    tracked. Decide whether to force-add the Phase 3 record or keep results somewhere
    tracked, otherwise these numbers are not recoverable from a fresh clone.
