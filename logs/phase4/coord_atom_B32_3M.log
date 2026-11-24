@@ -1,3 +1,4 @@
+TIME: less than 1h
 epoch=1 train_loss=2.241705 validation_loss=1.775184 | train coord=1.344637 atom=0.897069 | validation coord=1.212950 atom=0.562234
 epoch=2 train_loss=1.667557 validation_loss=1.606060 | train coord=1.174095 atom=0.493462 | validation coord=1.140072 atom=0.465988
 epoch=3 train_loss=1.564429 validation_loss=1.543876 | train coord=1.118620 atom=0.445809 | validation coord=1.103222 atom=0.440654

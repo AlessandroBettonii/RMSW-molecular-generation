@@ -4,7 +4,7 @@
 #SBATCH --job-name=joint_coord_atom
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=04:00:00
+#SBATCH --time=01:00:00
 #SBATCH --output=logs/joint_train_%j.out
 #SBATCH --error=logs/joint_train_%j.err
 

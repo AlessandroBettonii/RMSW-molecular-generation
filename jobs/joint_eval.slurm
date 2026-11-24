@@ -4,7 +4,7 @@
 #SBATCH --job-name=joint_eval
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=03:00:00
+#SBATCH --time=00:10:00
 #SBATCH --output=logs/joint_eval_%j.out
 #SBATCH --error=logs/joint_eval_%j.err
 
