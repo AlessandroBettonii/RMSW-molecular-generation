@@ -13,15 +13,15 @@ Do not regenerate, rename, or modify source `.smol` files as part of model imple
 The target is a **joint EGNN molecular generator** with:
 
 1. Continuous flow matching for 3D coordinates.
-2. A categorical flow for atom types, formal charges, and undirected bond categories. Gumbel and Fisher–Rao are candidate continuous-simplex paths; select a path only after deriving and checking its objective and sampler.
+2. Gumbel-Softmax flow matching on the simplex for atom types, formal charges, and undirected bond categories, reproducing Tang et al., [Gumbel-Softmax Flow Matching](https://arxiv.org/abs/2503.17361) (local copy `PDF papers/3.3.Gumbel.pdf`) as written, with one categorical variable per real atom and per unordered atom pair.
 3. An EGNN backbone that predicts coordinate velocity and clean categorical logits from the current noisy molecular state and time.
 4. A sampler that uses explicit atom counts, integrates all generated fields, decodes a symmetric molecule, and passes it through shared conversion and evaluation code.
 
-This is one joint model with separate paths and loss terms for continuous and categorical variables. Gumbel relaxation is not applied to coordinates. The target has no property guidance, classifier guidance, score-matching variant, or learned atom-count model. Build it in these six phases, and do not start joint molecular generation before the component paths work independently:
+This is one joint model with separate paths and loss terms for continuous and categorical variables. Gumbel relaxation is not applied to coordinates. The target has no property guidance, classifier guidance (the paper's STGFlow, §5), Gumbel-Softmax score-matching variant (§4), or learned atom-count model. Build it in these six phases, and do not start joint molecular generation before the component paths work independently:
 
 1. **Phase 1 — Reproduce the Vanilla EGNN baseline.** Copy and adapt SemlaFlow's Vanilla EGNN into this project's `src/models/`. Implement the project's input/output interfaces, direct coordinate-velocity head, count conditioning, and masks. Check gradients, rotation equivariance/invariance, permutation consistency, padding, and centered velocity.
 2. **Phase 2 — Reproduce coordinate Flow Matching.** Implement the declared coordinate interpolation, objective, and sampler with the EGNN. Generate untyped 3D point clouds for explicit or training-prior counts. Check held-out velocity loss, finite centered samples, integration stability, radius of gyration, and permutation/rotation-invariant pair-distance distributions against QM9. This phase does not claim chemical generation.
-3. **Phase 3 — Implement categorical Flow Matching.** Start with atom types only. Derive the selected categorical path, prior, conditional and marginal velocity, objective, endpoint behavior, and decoder. Compare candidate Gumbel and Fisher–Rao paths where appropriate. Check the implementation on small synthetic categorical distributions before using QM9.
+3. **Phase 3 — Implement Gumbel-Softmax categorical Flow Matching.** Start with atom types only. Implement the paper's interpolant (Eq. 9), denoising objective (Eq. 11), inference marginal velocity (Eq. 12–13), sampler (Algorithm 2), and argmax decoder exactly as specified in [Categorical path: Gumbel-Softmax flow matching](#categorical-path-gumbel-softmax-flow-matching). Run the numerical checks and the synthetic-distribution recovery tests in that section before using QM9.
 4. **Phase 4 — Joint coordinate and atom generation.** Combine the working coordinate and atom paths with the same EGNN. Do not provide clean coordinates or labels as model inputs. Verify joint training does not destabilize either modality.
 5. **Phase 5 — Add charges and bonds.** Add charge and undirected-bond heads and their categorical paths. Enforce exact bond symmetry and canonical upper-triangle sampling, loss, and integration.
 6. **Phase 6 — Molecular evaluation.** Add RDKit reconstruction and measure conversion, validity, uniqueness, novelty, connectedness, geometry, and distribution metrics with the denominators specified below.
@@ -56,19 +56,19 @@ The model returns a common `ModelPrediction` equivalent to:
 | `charge_logits` | `[B,N,3]` | Logits for the clean formal-charge class |
 | `bond_logits` | `[B,N,N,5]` | Logits for the clean bond class; symmetric by construction or explicit symmetrization |
 
-All real-atom and valid-pair predictions must be finite. Coordinate output on padding and bond output on invalid pairs is ignored. Clean labels and masks retain the data contract in `MODEL_INTERFACE_SPEC.md`.
+All real-atom and valid-pair predictions must be finite. Coordinate output on padding and bond output on invalid pairs is ignored. Clean labels and masks retain the data contract in `MODEL_INTERFACE_SPEC.md`. The softmax of each categorical logit tensor is the paper's clean-class prediction `x_theta(x_t, t)`: it is the quantity the training loss scores and the only quantity the categorical sampler consumes, so the heads never output a categorical velocity.
 
 The state/output table above describes the full target model. Earlier phases may disable unneeded modalities and heads while reusing the same EGNN blocks and config. Phase 2 has coordinates/time/counts only; Phase 3 develops the atom flow independently on synthetic distributions; Phases 4–6 use progressively joint noisy-state inputs and never supply clean coordinates to the atom head.
 
 ### Undirected-bond symmetry invariant
 
-Bond classes represent **one variable per unordered atom pair**. Define `upper_pair_mask = pair_mask & triu(ones(N,N), diagonal=1)` and use it as the canonical set for bond path sampling, loss, prior-frequency estimation, and sampling updates. The full bond feature tensor may be stored as `[B,N,N,K_bond]` for dense EGNN operations, but its two directed slots are mirror copies of the same variable, not independent random variables.
+Bond classes represent **one variable per unordered atom pair**. Define `upper_pair_mask = pair_mask & triu(ones(N,N), diagonal=1)` and use it as the canonical set for bond path sampling, loss, class-frequency diagnostics, and sampling updates. The full bond feature tensor may be stored as `[B,N,N,K_bond]` for dense EGNN operations, but its two directed slots are mirror copies of the same variable, not independent random variables.
 
 Enforce the invariant `bond_features_t[:,i,j,:] == bond_features_t[:,j,i,:]` at every time:
 
-1. During training path construction, sample the selected categorical path once for each valid `i < j` pair, then copy that exact state to `(j,i)`. Never draw independent noise for the two directed slots.
+1. During training path construction, draw one Gumbel vector and build the Eq. 9 state once for each valid `i < j` pair, then copy that exact state to `(j,i)`. Never draw independent noise for the two directed slots.
 2. Produce symmetric clean-class probabilities/logits from the EGNN, as already specified. Compute categorical marginal velocity only on canonical upper-triangle pairs and mirror that velocity exactly to the lower triangle.
-3. Initialize each unordered pair once from the selected path's derived prior. At every sampler step, integrate only `i < j`, then mirror the updated state. Do not independently normalize, clamp, sample, or update the reverse directed entry.
+3. Initialize each unordered pair once at the uniform state `1/K_bond`. At every sampler step, integrate only `i < j`, then mirror the updated state. Do not independently normalize, clamp, sample, or update the reverse directed entry.
 4. Keep the diagonal and padded pairs outside the categorical process: their simplex feature vectors and velocities are all zeros at every time, and their masks are false. The clean integer bond-label matrix may store class ID `0` (`NO_BOND`) on its diagonal for data-schema compatibility; that diagonal label is always excluded from path, loss, prior statistics, and integration. After decoding, the integer adjacency matrix uses `NO_BOND` ID `0` on the diagonal and padded entries.
 
 Check symmetry after path construction and after every integration step, not only after final class decoding. The lower triangle is a mirrored storage view; only the upper triangle contributes to bond-loss counts or categorical RNG draws.
@@ -89,7 +89,7 @@ The copied EGNN is a starting implementation, not a drop-in generator. Adapt it 
 4. Preserve the scalar-times-relative-coordinate update so coordinate outputs are rotation-equivariant and node states/logits remain invariant scalars. Mask padded updates and center predicted coordinate velocity over real atoms.
 5. Add project-specific atom, charge, and bond heads. Build bond logits from symmetric pair information (or symmetrize ordered-pair outputs with `(logits_ij + logits_ji) / 2`); mask invalid and diagonal pairs. The bond state/path/sampler still use only canonical upper-triangle variables and mirror them exactly.
 
-Semla's generator returns predicted coordinates, and its integrator converts those to a coordinate velocity. This project predicts `coord_velocity` directly, trained against the selected path's analytic target. Do not return `x_L` as though it were a velocity or silently substitute Semla's clean-coordinate parameterization. Categorical heads use the path/objective selected after the Gumbel derivation gate. Preserve the project's names, masks, vocabularies, and common prediction interface.
+Semla's generator returns predicted coordinates, and its integrator converts those to a coordinate velocity. This project predicts `coord_velocity` directly, trained against the coordinate path's analytic target. Do not return `x_L` as though it were a velocity or silently substitute Semla's clean-coordinate parameterization. Categorical heads are clean-class denoisers: they output logits whose softmax is the paper's `x_theta(x_t, t)`, and the sampler forms the categorical velocity from those probabilities. Preserve the project's names, masks, vocabularies, and common prediction interface.
 
 ### Starter `EGNNConfig`
 
@@ -123,7 +123,7 @@ Enable an explicit learned count embedding in the starter model. `atom_counts` i
 
 ## Training paths and objective
 
-Use a model time parameter `t` in `[0,1]`. The coordinate path uses `t=0` for its noise prior and `t=1` for data coordinates. The categorical path's source and endpoint meanings remain subject to the derivation gate; share one sampled time across modalities only if the selected categorical construction supports that coupling.
+Use a model time parameter `t` in `[0,1]`. The coordinate path uses `t=0` for its noise prior and `t=1` for data coordinates. The Gumbel-Softmax categorical path uses the same direction and the same closed interval: at `t=0` the temperature is `tau_max` and the simplex state is near-uniform, and at `t=1` the temperature is `tau(1) = tau_max * exp(-lambda)` and the state is concentrated near the target class. Both modalities therefore share one sampled time per molecule.
 
 ### Training-time sampling distribution
 
@@ -133,7 +133,9 @@ Make time sampling an explicit `TimeSamplingConfig`, serialized with the run. Th
 t_b ~ Uniform(0, 1), independently for b = 1..B
 ```
 
-Use that same `t_b` for coordinates and categorical features only if the selected categorical path's derivation supports a shared time parameter. Otherwise define and record a separate categorical time sampler rather than silently changing its distribution. Sample time independently of the clean molecule and atom count. Use a dedicated training-time RNG stream. For validation, use a fixed time/noise stream or a deterministic, documented schedule reused across epochs so validation objective changes are comparable. Record endpoint handling; do not sample exactly singular endpoints if the selected path is undefined there.
+This matches the paper's `t ~ Uniform(0,1)` per training example (Algorithm 1). Use the same `t_b` for the coordinate path and for every categorical variable of molecule `b`. Sample time independently of the clean molecule and atom count. Use a dedicated training-time RNG stream, and a separate named stream for the Gumbel noise of the categorical path. For validation, use a fixed time/noise stream (time, coordinate noise, and Gumbel noise) reused across epochs so validation objective changes are comparable.
+
+No endpoint exclusion is needed. `tau(t) = tau_max * exp(-lambda * t)` is finite and positive on the closed interval, so the Gumbel-Softmax interpolant is defined at `t=0` and `t=1`, and the linear coordinate interpolation is defined there as well. Draw `t_b` from the closed interval and do not clip it.
 
 ### Coordinate path
 
@@ -149,36 +151,149 @@ L_coord = masked_squared_error(coord_velocity, v_target)
 
 The same linear interpolation is used at each real atom; apply `atom_mask` to noise, state, target, prediction, and loss. Center both endpoint point clouds and center predicted velocity per molecule. This adapts Semla's linear coordinate path while retaining the project's explicit centered Gaussian prior; do not substitute Semla's sampled-molecule prior, optional optimal-transport matching, or interpolation noise without defining and recording a new path. `sigma_coord` is an explicit positive field in `CoordinatePathConfig`, nested in the serializable top-level model/run configuration, initially `1.0` in the already normalized coordinate units. Store it in every checkpoint; do not alter the preprocessing scale to tune the prior. After centering, the noise atoms are correlated (the per-molecule covariance is the centered projection of `sigma_coord^2 I`), which is intentional because generated coordinates must remain centered.
 
-### Categorical path: mathematical design gate
+### Categorical path: Gumbel-Softmax flow matching
 
-Gumbel and Fisher–Rao are candidate methods, not settled implementation specifications. Derive and compare candidates on synthetic categorical distributions before selecting one for QM9. For Gumbel specifically, the training interpolant and zero-Gumbel inference velocity must not be combined as if they were automatically the derivative and marginal flow of one path. The paper defines a Gumbel-perturbed interpolant in Eq. 9, derives a noise-dependent conditional derivative in Eq. 10, and then gives a zero-Gumbel conditional velocity in Eq. 13 for inference. Equation 13 is the derivative of the zero-Gumbel path; it omits the time derivative contribution of the sampled Gumbel terms in Eq. 9. In addition, for finite `lambda`, `tau(1) = tau_max * exp(-lambda)` is positive, and with finite Gumbel perturbations the target class need not be the largest perturbed logit. Therefore this plan does **not** assume that the stated Gumbel training path ends at a one-hot target, that its initial law is independent/uniform noise, or that the zero-noise inference field transports the training path's marginal. See the primary paper, [Gumbel-Softmax Flow Matching](https://arxiv.org/abs/2503.17361), §§3.1–3.2 and Appendix C.
+This path reproduces Gumbel-Softmax Flow Matching (Tang et al., 2025, [arXiv:2503.17361](https://arxiv.org/abs/2503.17361); local copy `PDF papers/3.3.Gumbel.pdf`) as written, in its denoising parameterization. Equation and algorithm numbers below refer to that paper. No formula is replaced by a project-specific alternative. The only additions are the ones this architecture and task force — one variable per atom and per atom pair, masks, bond symmetry, a shared time with the coordinate path, and two values the paper leaves unspecified — and each is marked **[adaptation]** where it appears.
 
-For clarity, differentiating the Eq. 9 interpolant while holding the sampled noise fixed gives the following identity. Set `a_i = 1[i == k] + g_i / beta`; since `tau'(t) = -lambda * tau(t)`, the exact derivative is
+Fisher–Rao is not implemented. `src/flows/categorical/fisher_rao_flow.py` stays an unimplemented stub, kept only so a later comparison has a place to live; it is not a prerequisite for Phase 3.
+
+#### Variables and notation
+
+The paper applies the path to one token of a sequence of length `L` and states that training and sampling run on all `L` tokens (Appendix H). This project's variables are **[adaptation]**:
+
+| Field | One variable per | Classes `K` | State tensor |
+| --- | --- | --- | --- |
+| Atom type | real atom | `5` (`H,C,N,O,F`) | `atom_features_t [B,N,5]` |
+| Formal charge | real atom | `3` (`-1,0,+1`) | `charge_features_t [B,N,3]` |
+| Bond | valid unordered pair `i < j` | `5` (`NO_BOND,SINGLE,DOUBLE,TRIPLE,AROMATIC`) | `bond_features_t [B,N,N,5]`, mirrored |
+
+For one variable, `k` is its clean class, `e_k` the one-hot vector, `x_t` in the simplex its noisy state, and `x_theta(x_t, t)` the network's predicted clean-class probability vector. All formulas act on the last dimension `[..., K]` independently per variable, so atoms `[B,N,K]` and canonical bond pairs share one implementation.
+
+#### Schedule and interpolant
 
 ```text
-u_i = (lambda / tau(t)) * x_t[i] * (a_i - sum_j x_t[j] * a_j)
+tau(t) = tau_max * exp(-lambda * t)                                   (Eq. 8)
+g_i    = -log(-log(U_i + eps) + eps),   U ~ Uniform(0,1)^K            (Algorithm 1)
+x_t    = softmax( (e_k + g / beta) / tau(t) )                         (Eq. 9)
 ```
 
-This depends on the sampled `g_i`. Setting `g=0` reduces it to the paper's Eq. 13, `(lambda / tau) * x_t[k] * (e_k - x_t)`, which is a different deterministic conditional path. Also, in the zero-temperature limit of the noisy Eq. 9 path, `argmax_i x_t[i]` is the argmax of `1[i == k] + g_i / beta`, not necessarily `k`; for standard independent Gumbels its target-win probability is `exp(beta) / (exp(beta) + K - 1)`. At the paper's finite endpoint temperature, the state is not exactly a vertex even when the target wins. These facts make the source, terminal, and inference laws explicit derivation obligations.
+`g` is one i.i.d. Gumbel vector per variable, drawn fresh each time the molecule is visited in training and held fixed within that forward pass. `beta >= 1` scales the noise down (Appendix G.2). Build the logits `(e_k + g/beta) / tau(t)` and apply a log-sum-exp softmax; do not exponentiate the numerator separately. With the paper's defaults the smallest temperature is `tau(1) = 10 * exp(-3) = 0.4979`, so the logit magnitude stays of order `(1 + |g|/beta) / 0.4979` and float32 softmax is adequate; still assert finiteness of the state.
 
-Before writing categorical path, objective, or sampling code, add a short derivation note (in this file or a linked `md/CATEGORICAL_PATH_DERIVATION.md`) for the selected candidate that explicitly supplies all of the following for the **same path**:
+#### Training objective
 
-1. **Conditional path:** define `p_t(x_t | x_1)` or a deterministic conditional map `x_t = psi_t(x_1, noise)` and specify which noise is sampled, held fixed along a trajectory, or set to zero.
-2. **Initial law:** derive `p_0(x_t)` by marginalizing the conditional path over the clean-data prior and any path noise. State how to sample from this exact law. If the method instead uses an approximate source law, state the approximation and measure its effect.
-3. **Terminal law:** derive `p_1` or the law at the actual finite stopping time `t_end`. State whether it is discrete, a distribution in the simplex interior, or a low-temperature approximation. Do not equate positive-temperature output with a one-hot target.
-4. **Conditional velocity:** differentiate the selected path with respect to time, retaining all time-dependent terms, including Gumbel terms when they are present. Verify tangent-space/mass conservation (`sum_i u_i = 0`) and boundary behavior. Distinguish a path's exact derivative from any heuristic or alternate inference field.
-5. **Marginal velocity:** derive `v_t(x_t) = E[u_t(x_t | x_1, noise) | x_t]`. Show whether the network's predicted clean-class probabilities alone are sufficient to form this expectation. If conditioning on path noise is also required, specify the posterior/augmentation or choose a different path/parameterization that makes the estimator implementable.
-6. **Prior and data prior:** derive the sampling prior from this path, then mix over separate training-only empirical class priors for atom types, charges, and bonds. Empirical class frequencies are mixture weights; they do not by themselves prove compatibility with a chosen `p_0`. For bonds, compute frequencies and denominators over valid upper-triangle pairs only. State whether priors are unconditional or conditioned on count/position/context.
-7. **Terminal decoding:** select one actual operation: sample a class from a specified categorical distribution, take argmax, or use a mathematically defined limiting/discretization rule. Quantify the discrepancy between the finite-time continuous endpoint and the desired discrete data law; report sampling and argmax as different decoding ablations if both are used.
-8. **Numerical checks:** on toy class counts, compare the analytic derivative to finite differences of the same path, verify simplex/tangent constraints, numerically check endpoint laws, test sensitivity to `tau_max`, `lambda`, and Gumbel scale, and prove seeded reproducibility. Include a test showing the inference field and training marginal are compatible under the selected derivation.
+The paper trains a denoiser, not a velocity regressor, and minimizes the negative log likelihood of the clean class under the predicted distribution (Eq. 11, Algorithm 1 `denoise` branch):
 
-For non-Gumbel candidates, apply the same checks using that path's own schedule and noise parameters; the Gumbel parameter names above are specific to the paper's construction.
+```text
+L_gumbel = E_{t, x_1 = e_k, g} [ -log <x_theta(x_t, t), e_k> ]        (Eq. 11)
+```
 
-Apply these requirements to Gumbel, Fisher–Rao, or any replacement candidate before selecting its formulas. In Phase 3, implement and validate atom types only on synthetic distributions. Once that path works, extend to joint atoms in Phase 4, then charges and bonds in Phase 5 with feature-specific class counts and masks. Train with the loss proved by the selected derivation and use its matching marginal field at sampling. Atom/charge losses exclude padding; bond loss counts only valid `i < j` pairs. Keep schedules and RNGs configurable and checkpointed. Declare any finite `t_end`, temperature floor, prior approximation, or decoding rule in configuration.
+With `x_theta = softmax(head_logits)`, this is exactly masked cross-entropy of the clean integer label against the head logits, which is the loss already specified in [Loss composition and reductions](#loss-composition-and-reductions). Proposition 3 (Appendix C.3) is the paper's statement that this objective has the same gradient as flow matching against the Eq. 13 field.
+
+Algorithm 1 also offers an `else` branch that regresses the Eq. 13 field under an MSE loss. The paper uses the denoising branch for all of its experiments, and the denoising branch is also what this project's logit heads and cross-entropy reductions already produce. Implement the denoising branch only; the MSE branch is not part of this plan.
+
+#### Marginal velocity at inference
+
+The paper sets the Gumbel term to zero in the conditional velocity at inference (§3.2, Appendix C.1), giving
+
+```text
+u_t(x_t | x_1 = e_k) = (lambda / tau(t)) * x_{t,k} * (e_k - x_t)      (Eq. 13)
+```
+
+and forms the marginal field as the mixture of conditional fields weighted by the predicted clean-class probabilities (Eq. 12):
+
+```text
+u_theta(x_t) = sum_k <x_theta, e_k> * (lambda / tau(t)) * x_{t,k} * (e_k - x_t)
+             = (lambda / tau(t)) * ( x_t * x_theta - x_t * <x_t, x_theta> )
+```
+
+The second line is algebraically identical to the first (verified: max absolute difference of order `1e-18` in float64 for random `x_t`, `x_theta`) and is the form to implement: `O(K)` per variable with no loop over classes. Proposition 2 gives `sum_i u_i = 0`; assert it to `1e-6` (float32) on every step for real atoms and valid pairs.
+
+#### Sampler (Algorithm 2)
+
+```text
+dt <- 1 / N_steps
+x  <- 1/K for every variable                           (Algorithm 2 initialization)
+for n = 0 .. N_steps - 1:
+    t      <- n * dt
+    x_theta <- softmax(head_logits(X_t, t))            (one EGNN call for the joint state)
+    u      <- (lambda / tau(t)) * ( x * x_theta - x * <x, x_theta> )
+    x      <- x + dt * u
+    x      <- SIMPLEXPROJ(x)
+class  <- argmax(x)                                    (Algorithm 2 decoding)
+```
+
+The time grid, step count, and the integration of coordinates in the same loop follow [Sampler and decoding](#sampler-and-decoding). `SIMPLEXPROJ` is named but not defined in the paper: implement the Euclidean projection onto `{x >= 0, sum x = 1}` and log how often it moves the state by more than a configured tolerance **[adaptation, value unspecified in the paper]**. With the defaults it should be inactive: `dt * lambda / tau(t) <= 0.0585` over the grid points at `N_steps = 100` (bound `lambda * exp(lambda) / (tau_max * N_steps) = 0.0603` at `t = 1`), and the oracle run below keeps every entry at or above `0.0949`. A projection that fires often is a signal of a step-size or temperature problem, not something to absorb silently.
+
+The paper's decoder is `argmax` (Algorithm 2). Use it as the only decoder for the baseline. Sampling a class from the endpoint state instead is a different decoder; report it only as a named ablation if it is run at all.
+
+#### `GumbelPathConfig`
+
+One serializable config, nested in the model/run configuration and stored in every checkpoint.
+
+| Field | Initial value | Source |
+| --- | --- | --- |
+| `tau_max` | `10.0` | Appendix G.2 |
+| `lambda_decay` | `3.0` | Appendix G.2 |
+| `beta` | `2.0` | Appendix G.2 (all experiments outside the toy study) |
+| `gumbel_eps` | `1e-10` | **[adaptation]** Algorithm 1 uses `eps` without giving a value |
+| `steps` | `100` | Appendix G.2 |
+| `decoder` | `"argmax"` | Algorithm 2 |
+| `simplex_proj` | enabled, activity logged | Algorithm 2 |
+
+The same `tau_max`, `lambda_decay`, and `beta` apply to atom, charge, and bond variables. Per-field values would be a project-specific departure; introduce them only with a recorded reason and a reported comparison.
+
+#### Molecular adaptations
+
+These are forced by the architecture and the generative task, not by a preference about the path:
+
+1. **Per-variable noise.** Draw one independent Gumbel vector per real atom (type and charge separately) and per valid upper-triangle pair. The paper's per-token independence carries over unchanged.
+2. **Masks.** Padded atoms, diagonal pairs, and pairs involving a padded atom are outside the process: their simplex states and velocities are exactly zero at every time, they contribute no Gumbel draws, no loss terms, and no integration updates.
+3. **Bond symmetry.** Sample the Eq. 9 state once per `i < j`, then mirror it to `(j,i)`; compute `u_theta` on `upper_pair_mask` only and mirror the updated state after each step, as required by [Undirected-bond symmetry invariant](#undirected-bond-symmetry-invariant).
+4. **Shared time.** One `t` per molecule for coordinates and all categorical variables, as specified above.
+5. **Network inputs.** The EGNN consumes the simplex states `x_t` as declared in [Model state and prediction interface](#model-state-and-prediction-interface) — atom and charge features on nodes, bond features on edges — plus time and count conditioning. No clean labels, no log-probability features, no additional categorical embedding.
+6. **Sampling start and sample diversity.** Algorithm 2 starts every categorical variable at the single point `1/K`, so the categorical initialization carries no per-sample randomness. In this model the per-sample variation at `t=0` comes from the sampled atom count, the centered Gaussian coordinate prior, and the resulting context through the EGNN, which differ between samples and across the molecule. Keep the paper's `1/K` start; do not add categorical prior noise or an empirical class-frequency prior to make trajectories differ. Measuring whether generated categorical distributions are diverse enough is part of Phase 3 and Phase 6 reporting.
+
+Point 6 removes the earlier plan's requirement to mix the sampling prior with training-split class frequencies. That requirement was written for a path whose prior had to be derived; the paper fixes the prior to `1/K`, and a frequency-mixed prior would be an alternative construction. Training-split class frequencies are still computed and reported as diagnostics (atom, charge, and bond frequencies over valid upper-triangle pairs for bonds) and compared against generated frequencies in [Distribution and geometry monitoring](#distribution-and-geometry-monitoring); they do not enter the path.
+
+#### Properties to measure, not assume
+
+The paper's construction has three properties that this plan records explicitly so that results are read correctly. None of them changes the implementation, which follows the paper.
+
+1. **The endpoint is in the simplex interior, not at a vertex.** `tau(1) = tau_max * exp(-lambda) = 0.4979` with the defaults. Integrating the inference field with an oracle one-hot denoiser from `1/K` for 100 steps ends at `[0.6205, 0.0949, 0.0949, 0.0949, 0.0949]` for `K = 5` and `[0.7675, 0.1163, 0.1163]` for `K = 3`. The argmax is the target class, which is why Algorithm 2 decodes with argmax. Report the endpoint margin (largest minus second-largest entry) as a sampler diagnostic; do not describe the state at `t=1` as one-hot.
+2. **The training input's largest entry is often not the target class.** Under Eq. 9 the ranking of `x_t` is the ranking of `e_k + g/beta`, so `P(argmax x_t = k) = exp(beta) / (exp(beta) + K - 1)`, constant in `t`: `0.6488` for `K = 5` and `0.7870` for `K = 3` at `beta = 2` (Monte Carlo at 200k draws: `0.6484`, `0.7867`). This is the paper's intended label noise (Appendix A.2): the denoiser must use context rather than reading the answer off the input. It also means each categorical loss term has a non-zero floor, since `x_t` does not determine `k` and a perfect denoiser still carries the residual uncertainty of the clean class given the whole noisy state. Read a non-zero plateau in a per-field training loss with that in mind rather than as a bug, and estimate the floor on the synthetic cases where the exact posterior is computable.
+3. **The inference field is not the time derivative of the training interpolant.** Eq. 10 is the derivative of Eq. 9 with `g` held fixed; Eq. 13 sets `g = 0`. The paper states the substitution as a design choice ("we want the velocity field to point toward the predicted denoised distribution", §3.2). This plan follows the paper, so generated distributions are an empirical question: measure the generated atom, charge, and bond class distributions against the training split (Phase 3 for atom types on synthetic data and QM9, Phase 6 for molecules) and report them alongside validity rather than assuming the path transports its prior to the data law. [`GUMBEL_INCREASING_SIGNAL_PATH.md`](GUMBEL_INCREASING_SIGNAL_PATH.md) specifies a modified path for which Eq. 13 is exact; it is a separate, unimplemented variant and is not part of this baseline.
+
+#### Phase 3 verification
+
+Run these before QM9 atom types, on single variables and on small synthetic categorical distributions. They check the implementation against the paper's own formulas; they are not a re-derivation of the path.
+
+| Check | Pass criterion |
+| --- | --- |
+| Interpolant boundary | measure `max_i abs(x_0,i - 1/K)` at `tau_max = 10` against the paper's `psi_0 ~ 1/V` claim (Appendix G.2). Reference values over 20k draws: per-draw mean `0.022`, sample maximum `0.105` for `K = 5`; `0.029` and `0.167` for `K = 3`. The start is near-uniform on average but not uniform for every draw; record both statistics instead of asserting a single threshold |
+| Softmax numerics | states finite for `t` in `[0,1]`, including `t=1`, in the training dtype; no NaN/Inf with `gumbel_eps` applied as in Algorithm 1 |
+| Velocity equivalence | vectorized `u_theta` equals the Eq. 12 class-sum to `1e-12` (float64) |
+| Tangency | `abs(sum_i u_i) < 1e-12` (float64) and `< 1e-6` (float32) for random `x_t`, `x_theta` |
+| Eq. 13 against its own path | Eq. 13 matches central finite differences of `softmax(e_k / tau(t))` to `1e-6` (measured `3.8e-11` in float64), and Eq. 10 matches finite differences of Eq. 9 at fixed `g` to the same tolerance (`5.7e-11`); separately record the gap between Eq. 13 and Eq. 10 at the same `x_t`, which is draw-dependent and of order `0.3` (one draw at `t=0.6`, `K=5`: `0.27` max abs), so property 3 above is a measured number in the test record |
+| Target-win rate | empirical `P(argmax x_t = k)` matches `exp(beta)/(exp(beta)+K-1)` within Monte Carlo tolerance at several `t` |
+| Oracle endpoint | oracle one-hot denoiser, `N_steps = 100`: endpoint entries match `0.6205/0.0949` (`K=5`) and `0.7675/0.1163` (`K=3`) to `1e-3`, argmax correct |
+| Simplex invariants along a trajectory | entries stay non-negative and sum to 1 within `1e-6`; count and log every `SIMPLEXPROJ` activation |
+| Synthetic recovery, one variable | train the denoiser on a known imbalanced categorical distribution (for example `[0.50,0.35,0.08,0.05,0.02]`, QM9-like) and compare the generated argmax law to it by total variation at `N_steps` in `{25,50,100,200}` |
+| Synthetic recovery, correlated variables | same with several coupled variables and a known joint table, so the mixture-of-conditionals behavior is exercised on correlated targets as it will be in a molecule |
+| Masks, symmetry, seeds | identical outputs for identical seeds; padded atoms, diagonal and invalid pairs exactly zero after path construction and after every step; bond states and velocities exactly symmetric |
+
+Record the measured values, not only pass/fail, since the synthetic total-variation numbers are the reference point for judging QM9 categorical distributions later.
+
+#### Ablations
+
+Keep the paper's defaults as the baseline and change one group at a time, selecting on validation data only: `tau_max` in `{5,10,20}`, `lambda_decay` in `{1,3,5}`, `beta` in `{2,10}` (Appendix G.2 reports similar toy performance for `beta` from 2 to 10), and `steps` in `{25,50,100,200}`. Record each run's `GumbelPathConfig` in its manifest.
+
+#### Order of extension
+
+Phase 3 implements and validates atom types only. Phase 4 adds the joint coordinate and atom-type model with the same path and the shared time. Phase 5 adds charges and bonds with their own class counts and masks, bonds on canonical upper-triangle pairs only. Atom and charge losses exclude padding; bond loss counts each valid `i < j` pair once. Keep `GumbelPathConfig`, the sampler config, and all RNG streams configurable and checkpointed.
 
 ### Loss composition and reductions
 
-Return a `LossReport` with `coord`, `atom`, `charge`, `bond`, and `total` terms plus contributing atom/pair counts. For each term, first reduce over valid entries within each molecule, then average over molecules with at least one valid entry. For coordinates, average squared error over the three vector components for each real atom before averaging atoms and molecules. For atom and charge terms, the current candidate is cross-entropy against clean labels, averaged over real atoms per molecule; for bonds, the candidate is cross-entropy over valid upper-triangle pairs per molecule. Treat these categorical losses as provisional until the derivation gate confirms the clean-denoiser objective for the selected path. State how one-atom molecules contribute no bond term.
+Return a `LossReport` with `coord`, `atom`, `charge`, `bond`, and `total` terms plus contributing atom/pair counts. For each term, first reduce over valid entries within each molecule, then average over molecules with at least one valid entry. For coordinates, average squared error over the three vector components for each real atom before averaging atoms and molecules. For atom and charge terms, use cross-entropy against clean labels, averaged over real atoms per molecule; for bonds, cross-entropy over valid upper-triangle pairs per molecule. This is the paper's `L_gumbel` (Eq. 11) applied per variable: `-log` of the predicted probability of the clean class, with `x_theta = softmax(head_logits)`. The reductions above (per molecule first, then over molecules) are this project's choice and are not specified by the paper, which states only the per-token expectation; record them in the run manifest. State how one-atom molecules contribute no bond term.
 
 Combine terms with explicit configurable weights:
 
@@ -188,6 +303,8 @@ L_total = w_coord * L_coord + w_atom * L_atom
 ```
 
 Do not guess final weights or hide class imbalance. Begin with logged unweighted terms and class-frequency diagnostics; select and record weights using training/validation behavior only. A later class-weighting or valence-aware objective is a separately reported change.
+
+Log each categorical term against the label-noise floor of property 2 in the categorical-path section: under Eq. 9 the input's largest entry is the clean class with probability `exp(beta)/(exp(beta)+K-1)`, so these terms plateau above zero by construction.
 
 ## Optimization and `TrainingConfig`
 
@@ -217,9 +334,14 @@ All starter values are for an initial reproducible experiment, not evidence of b
 
 ## Sampler and decoding
 
-After the categorical math gate is satisfied, implement a reproducible Euler sampler first, with solver, integration grid, and step count configurable. It starts from the derived coordinate and categorical priors, calls the EGNN at each step, updates coordinates using `coord_velocity`, and updates each categorical state using the marginal velocity proved for the selected path. Clamp only for numerical stability; do not silently replace a continuous simplex state by a hard class at intermediate steps. Stop at the configured finite `t_end`, record the resulting endpoint law/approximation, and apply the explicitly selected categorical decoder. Sampling from probabilities and argmax are different decoders and must not be described as interchangeable. Verify sampler output against the derived terminal law on toy cases before molecule generation.
+Implement one reproducible Euler sampler, with integration grid and step count configurable. It integrates coordinates and categorical variables on the same uniform grid `t_n = n / N_steps` for `n = 0 .. N_steps - 1`, with `N_steps = 100` initially (the paper's Appendix G.2 value, and the step count already used by the coordinate sampler). One EGNN call per step produces `coord_velocity` and all clean-class logits from the current joint state.
 
-For bonds specifically, compute `v_bond` on `upper_pair_mask` only, mirror it to the lower triangle, update upper-triangle states once per Euler step, and mirror the updated states immediately. Keep diagonal and invalid pair states/velocities exactly zero. Assert the symmetry and mask invariants after initialization, every step, and endpoint decoding.
+- **Coordinates:** start from the centered Gaussian prior of [Coordinate path](#coordinate-path) and take `coords <- coords + dt * coord_velocity`, re-centering over real atoms.
+- **Categorical variables:** start every variable at `1/K` and apply the Gumbel-Softmax update of [Sampler (Algorithm 2)](#sampler-algorithm-2), using `x_theta = softmax(logits)` from the same call, followed by `SIMPLEXPROJ`.
+
+Integrate to `t = 1`; the Gumbel path needs no early stop, since `tau(1) = tau_max * exp(-lambda)` is positive and the state is defined there. Do not replace a continuous simplex state by a hard class at intermediate steps. Decode with `argmax` at `t = 1` and record the endpoint margin per field. Sampling a class from the endpoint state is a different decoder and must not be described as interchangeable with argmax. Verify the sampler on the synthetic cases of the Phase 3 verification table before molecule generation.
+
+For bonds specifically, compute `u_theta` on `upper_pair_mask` only, mirror it to the lower triangle, update upper-triangle states once per Euler step, and mirror the updated states immediately. Keep diagonal and invalid pair states/velocities exactly zero. Assert the symmetry and mask invariants after initialization, every step, and endpoint decoding.
 
 The sampler contract is:
 
@@ -310,9 +432,9 @@ src/
 ├── flows/
 │   ├── coordinate_flow.py
 │   ├── categorical/
-│   │   ├── base.py
-│   │   ├── gumbel_flow.py
-│   │   └── fisher_rao_flow.py
+│   │   ├── base.py            # shared interface, Gumbel draws, masks, simplex checks
+│   │   ├── gumbel_flow.py     # GumbelSoftmaxPath: Eq. 8-13, Algorithms 1-2
+│   │   └── fisher_rao_flow.py # unimplemented stub; not required by any phase
 │   └── sampler.py
 ├── training/
 │   ├── trainer.py
@@ -325,7 +447,7 @@ src/
 1. **Prepare shared contracts and the data boundary.** Define the common state/prediction/config types needed by the modules. Keep existing preprocessing and batching contracts, validate masks and symmetric clean bond labels, and leave `.smol` inputs untouched.
 2. **Phase 1 — Vanilla EGNN.** Adapt the Semla implementation into `models/egnn.py`, `models/molecular_generator.py`, and `models/heads.py`. Implement direct coordinate velocity, count conditioning, and masks; check forward/backward, equivariance, invariance, permutation consistency, and padding behavior.
 3. **Phase 2 — coordinate flow.** Implement the path, objective, and coordinate sampling in `flows/coordinate_flow.py` and `flows/sampler.py`; train the coordinate-only model and check point-cloud statistics and integration stability.
-4. **Phase 3 — categorical flow.** Derive and review the categorical math before implementing a candidate in `flows/categorical/`. Begin with atom types and synthetic categorical distributions; check path derivatives, simplex/tangent constraints, initial and terminal laws, the matching marginal field, decoder behavior, and seeded reproducibility. Keep Gumbel and Fisher–Rao candidates separate until a path is selected.
+4. **Phase 3 — Gumbel-Softmax categorical flow.** Implement the shared interface and helpers in `flows/categorical/base.py` and the path in `flows/categorical/gumbel_flow.py`: `GumbelPathConfig`, Gumbel draws and the Eq. 9 interpolant, the Eq. 12–13 marginal velocity, the Algorithm 2 step with `SIMPLEXPROJ`, and the argmax decoder. Add masked cross-entropy to `training/losses.py` with the reductions above. Work on `[..., K]` tensors with a boolean mask so atoms and canonical bond pairs share the code. Begin with atom types and the synthetic distributions of the Phase 3 verification table, recording measured values.
 5. **Phase 4 — joint coordinates and atom types.** Combine the independently working paths in the same generator and confirm training remains stable for both.
 6. **Phase 5 — charges and bonds.** Add charge and bond paths and heads; enforce upper-triangle sampling/integration and exact bond symmetry at every path and sampler step.
 7. **Phase 6 — decoding and evaluation.** Implement the independent RDKit decoder and evaluation; exercise conversion, sanitization, connectivity, geometry, and denominator accounting.
@@ -338,7 +460,9 @@ src/
 - `EGNNConfig` is serialized and restored with exact layer widths/depth, MLPs, activation, residual, normalization, dropout, time embedding, edge-state update, and aggregation settings.
 - Count embeddings receive the same exact counts during training and sampling; the independently supplied atom mask still controls padding, and unsupported counts fail clearly.
 - Coordinate prior samples use `sigma_coord` in normalized coordinate units, are centered over real atoms, and are zero on padding; coordinate states/targets are finite, and the target velocity is equivariant with zero masked mean.
-- The selected categorical path passes the mathematical gate: analytic and finite-difference velocities agree; initial/terminal laws and the marginal velocity agree with derivation; categorical velocities sum to zero; and endpoint decoding behavior is measured rather than assumed.
+- The Gumbel-Softmax path passes the Phase 3 verification table: interpolant boundary values, finite states at both endpoints, vectorized velocity equal to the Eq. 12 class-sum, velocities summing to zero, Eq. 13 matching finite differences of its own zero-noise path, the measured target-win rate, the oracle endpoint values, and the synthetic recovery TV numbers.
+- `GumbelPathConfig` (`tau_max`, `lambda_decay`, `beta`, `gumbel_eps`, `steps`, `decoder`, `simplex_proj`) is serialized in every checkpoint, and `SIMPLEXPROJ` activations are counted during sampling.
+- Categorical sampling starts every variable at `1/K`, uses no clean labels and no class-frequency prior, and decodes by argmax; endpoint margins per field are recorded.
 - Atom/charge losses ignore padding; bond loss counts only `i < j` valid pairs and cannot count a bond twice. Bond path samples and states are exactly symmetric after training-path construction and at every sampler step; categorical random draws and integration updates occur once per unordered pair; diagonal/padded bond feature states and velocities remain zero.
 - EGNN outputs have correct rotation behavior: coordinate velocity rotates with coordinates, categorical logits do not change under a rigid rotation, and permutation of atoms permutes node/pair outputs consistently.
 - Generation uses no clean target labels or ground-truth bond adjacency; generated bonds are symmetric and masks/counts match requested sizes.
@@ -353,7 +477,10 @@ src/
 - Current split sizes are train `96,663`, validation `19,835`, and test `12,930`; exact source membership/provenance is unknown. Treat splits as provisional and document any provenance findings separately.
 - Investigate split provenance independently of the model implementation: identify available source files or download records, determine whether preprocessing filtered/reordered records, and propose a deterministic split only if the current splits cannot be justified. Do not replace current data as part of this investigation. Resolve provenance before making benchmark-comparison claims; it need not block the model/path implementation against the fixed provisional splits.
 - `.smol` coordinates have no unit metadata. The project assumes Å by user direction, scales by `1.723299503326416`, then arithmetic-centers; only training receives random SO(3) augmentation under the current contract.
-- The reference SemlaFlow QM9 flow implementation uses its own coordinate prior/matching options and categorical/integration choices. This plan adapts its EGNN code and linear coordinate-flow mechanics, but keeps this project's declared coordinate prior and does not copy Semla's categorical loss or sampler formulas into the selected categorical baseline without an explicit derivation.
+- The reference SemlaFlow QM9 flow implementation uses its own coordinate prior/matching options and categorical/integration choices. This plan adapts its EGNN code and linear coordinate-flow mechanics, but keeps this project's declared coordinate prior and takes every categorical formula from the Gumbel-Softmax paper instead of Semla's categorical loss or sampler.
+- The paper's released code link (`huggingface.co/ChatterjeeLab/GumbelFlow`) was not accessible when this plan was written, and arXiv has only v1. The implementation therefore follows the paper text, and any later comparison against released code is a separate record.
+- The paper's experiments are on biological sequences (DNA promoters, proteins, peptides) with a DiT backbone and `L` independent token positions. This project applies the same per-variable path to three coupled molecular fields on an EGNN, with masks, bond symmetry, and a shared time with the coordinate flow. Those are the only departures, and they are marked in the categorical-path section. No hyperparameter in `GumbelPathConfig` has been validated for molecules; the Appendix G.2 values are starting points.
+- The inference field (Eq. 13) is not the time derivative of the training interpolant (Eq. 9); the paper makes that substitution deliberately. This baseline reproduces it, so whether the generated categorical distributions match the training split is reported as a measurement, in Phase 3 on synthetic data and in Phase 6 on molecules. [`GUMBEL_INCREASING_SIGNAL_PATH.md`](GUMBEL_INCREASING_SIGNAL_PATH.md) specifies an unimplemented variant that removes the mismatch; it is not part of this baseline.
 - Structural integrity and successful RDKit sanitization are not interchangeable. Report the defined validity metrics and invalid samples.
 
 ## Guardrails
