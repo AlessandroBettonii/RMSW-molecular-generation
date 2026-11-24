@@ -213,10 +213,34 @@ seed reproducibility, the collapse contrast, and the near-constant-denoiser case
    unnecessary; if not, the fallback is already measured. Note the replicator argument
    above: a collapse there should be diagnosed against the EGNN head's sensitivity to
    coordinate context, not against the start alone.
-   **Status (2026-11-24):** tooling in place. `sample_molecules` runs both starts on identical
-   counts and coordinate prior noise, and `scripts/evaluate_joint.py` reports the paired result.
-   The measurement is pending the cluster run; see
-   [`PHASE4_JOINT_EVALUATION.md`](PHASE4_JOINT_EVALUATION.md).
+   **Status (2026-11-24): measured, and the answer is mixed.** The cluster run
+   (`outputs/phase4/coord_atom_B32_3M_eval.json`, 2,000 samples per start, 100 steps,
+   identical counts and coordinate prior noise) gives:
+
+   | | `gumbel` | `uniform` | Matched-count train reference |
+   | --- | --- | --- | --- |
+   | Within-count modal share | 0.211 | 0.385 | 0.319 |
+   | Distinct compositions | 366 | 186 | 227 |
+   | Excess over atom counts | 345 | 165 | 206 |
+   | Atom-type TV to train | 0.059 | 0.124 | 0 |
+   | N / O frequency (train 0.057 / 0.077) | 0.032 / 0.044 | 0.005 / 0.005 | — |
+
+   - **On diversity, point 6's original claim held.** `"uniform"` does *not* collapse: its
+     modal share is close to the training reference and it yields 165 excess compositions.
+     With a trained, input-sensitive denoiser, coordinate and count context alone restore
+     per-sample diversity from `1/K`. The Phase 3 collapse was a property of
+     input-insensitive denoisers, exactly as the replicator argument above predicted, so
+     the Gumbel start was not *necessary* for diversity.
+   - **On the generated distribution, `"uniform"` fails.** It drops N and O by roughly an
+     order of magnitude, generating essentially hydrocarbons, at more than double
+     `gumbel`'s total variation. This axis was not part of the original claim and is the
+     reason the `"gumbel"` default stays — now on measured grounds rather than as a
+     precaution.
+
+   The two starts agree on 0.541 of atoms but on only 0.0005 of whole sequences. Full
+   record: [`PHASE4_JOINT_EVALUATION.md`](PHASE4_JOINT_EVALUATION.md) §4.2. Neither start
+   produces chemically valid molecules at this checkpoint, for reasons that are unrelated
+   to the start; see [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md).
 3. **Report the endpoint-margin distribution, not just the mean**, and count near-ties
    where `argmax` is decided below a declared tolerance. The sampler currently returns
    per-variable margins but only summary statistics are recorded.

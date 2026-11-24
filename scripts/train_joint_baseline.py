@@ -56,6 +56,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-optimizer-steps", type=int)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
+    # model capacity (defaults are the EGNNConfig defaults, i.e. the Phase 2/4 baseline)
+    parser.add_argument("--num-layers", type=int, default=EGNNConfig.num_layers,
+                        help=f"EGNN message-passing layers (default: {EGNNConfig.num_layers})")
+    parser.add_argument("--hidden-dim", type=int, default=EGNNConfig.hidden_dim,
+                        help=f"EGNN hidden width (default: {EGNNConfig.hidden_dim})")
     # paths and objective
     parser.add_argument("--sigma-coord", type=float, default=1.0)
     parser.add_argument("--tau-max", type=float, default=10.0, help="Gumbel path tau_max (Appendix G.2)")
@@ -101,6 +106,8 @@ def main() -> None:
     args = parse_args()
     if args.batch_size < 1 or args.epochs < 1 or args.num_workers < 0:
         raise ValueError("batch size and epochs must be positive; workers must be non-negative")
+    if args.num_layers < 1 or args.hidden_dim < 1:
+        raise ValueError("--num-layers and --hidden-dim must be positive")
     if args.log_interval < 1:
         raise ValueError("--log-interval must be positive")
     if args.max_optimizer_steps is not None and args.max_optimizer_steps < 1:
@@ -160,7 +167,12 @@ def main() -> None:
         generator=torch.Generator().manual_seed(config.resolved_validation_seed + 2),
     )
 
-    model = MolecularGenerator(EGNNConfig(max_atoms=config.bucket_sizes[-1])).to(args.device)
+    model = MolecularGenerator(EGNNConfig(
+        max_atoms=config.bucket_sizes[-1], num_layers=args.num_layers, hidden_dim=args.hidden_dim,
+    )).to(args.device)
+    parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    print(f"EGNN: {args.num_layers} layers, hidden {args.hidden_dim}, "
+          f"{parameter_count / 1e6:.2f}M parameters", flush=True)
 
     run_metadata = {
         "phase": "4: joint coordinates + atom types",
@@ -175,6 +187,7 @@ def main() -> None:
         "coordinate_augmentation_seed": config.resolved_coordinate_augmentation_seed,
         "data_loader_worker_seed": config.resolved_data_order_seed + 1,
         "device": str(args.device),
+        "model_parameter_count": parameter_count,
         "torch_version": torch.__version__,
         "python_version": platform.python_version(),
     }

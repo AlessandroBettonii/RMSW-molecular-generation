@@ -325,6 +325,26 @@ def _check_resume_objective(checkpoint: Mapping[str, Any], objective: TrainingOb
             )
 
 
+def _check_resume_model(checkpoint: Mapping[str, Any], model: nn.Module) -> None:
+    """Refuse to resume into a differently shaped model.
+
+    Without this, a capacity change is only caught later by the state-dict
+    load, as a tensor-shape error that does not name the setting that moved.
+    """
+    recorded = checkpoint.get("model_config")
+    current = _model_config(model)
+    if not recorded or not current:
+        return
+    differing = {
+        key: (recorded.get(key), current[key])
+        for key in current
+        if key in recorded and recorded.get(key) != current[key]
+    }
+    if differing:
+        details = ", ".join(f"{key}: checkpoint {was!r} vs this run {now!r}" for key, (was, now) in differing.items())
+        raise ValueError(f"cannot resume: model configuration differs ({details})")
+
+
 def _format_terms(values: Mapping[str, Any], terms: Iterable[str]) -> str:
     return " ".join(f"{name}={float(values[name]):.6f}" for name in terms)
 
@@ -696,7 +716,9 @@ def fit(
             generator.manual_seed(training_seeds[name])
     else:
         # resume from a checkpoint
-        _check_resume_objective(read_checkpoint(resume_from, "cpu"), objective)
+        resumed_metadata = read_checkpoint(resume_from, "cpu")
+        _check_resume_objective(resumed_metadata, objective)
+        _check_resume_model(resumed_metadata, model)
         checkpoint = load_checkpoint(
             resume_from,
             model=model,

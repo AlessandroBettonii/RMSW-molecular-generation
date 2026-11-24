@@ -50,6 +50,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--sigma-coord", type=float, default=1.0)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
+    # model capacity (defaults are the EGNNConfig defaults, i.e. the Phase 2 baseline)
+    parser.add_argument("--num-layers", type=int, default=EGNNConfig.num_layers,
+                        help=f"EGNN message-passing layers (default: {EGNNConfig.num_layers})")
+    parser.add_argument("--hidden-dim", type=int, default=EGNNConfig.hidden_dim,
+                        help=f"EGNN hidden width (default: {EGNNConfig.hidden_dim})")
     # hardware configuration
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     # Reproducibility and resuming
@@ -95,6 +100,8 @@ def main() -> None:
     # validate arguments
     if args.batch_size < 1 or args.epochs < 1 or args.num_workers < 0:
         raise ValueError("batch size and epochs must be positive; workers must be non-negative")
+    if args.num_layers < 1 or args.hidden_dim < 1:
+        raise ValueError("--num-layers and --hidden-dim must be positive")
     if args.log_interval < 1:
         raise ValueError("--log-interval must be positive")
     if args.max_optimizer_steps is not None and args.max_optimizer_steps < 1:
@@ -168,8 +175,12 @@ def main() -> None:
     )
 
     # Model generation
-    model = MolecularGenerator(EGNNConfig(max_atoms=config.bucket_sizes[-1])).to(args.device)
-    
+    model = MolecularGenerator(EGNNConfig(
+        max_atoms=config.bucket_sizes[-1], num_layers=args.num_layers, hidden_dim=args.hidden_dim,
+    )).to(args.device)
+    print(f"EGNN: {args.num_layers} layers, hidden {args.hidden_dim}, "
+          f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters", flush=True)
+
     # Model training
     fit_coordinate_flow(
         model,

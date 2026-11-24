@@ -19,6 +19,16 @@ Two questions from the implementation plan:
    Sampled geometry is compared with QM9 as in Phase 2, for the joint model
    and (if given) the coordinate-only model on identical prior noise.
 
+3. **Are the samples chemically plausible?**  Distance-based stability in the
+   EDM convention (``evaluation/stability_metrics``), reported for the samples
+   and for the reference set, which calibrates the metric.  Pooled geometry
+   distances can match QM9 closely while stability is near zero, so the
+   report also includes per-element-pair distances and a noise-tolerance
+   ladder: real reference geometries perturbed by Gaussian noise of a known
+   sigma, scored with their true types.  Matching the model's atom stability
+   to a rung of that ladder turns the metric into an effective coordinate
+   error in angstrom.
+
 2. **Do coordinate and count context supply diversity from a 1/K start?**
    Sample the same checkpoint with ``init="gumbel"`` and ``init="uniform"``,
    with identical atom counts and identical coordinate prior noise, and
@@ -70,6 +80,11 @@ from evaluation.point_cloud_metrics import (  # noqa: E402
     point_cloud_statistics,
     strip_raw,
 )
+from evaluation.stability_metrics import (  # noqa: E402
+    connectivity_rate,
+    pair_distance_summary,
+    stability_summary,
+)
 from flows.atom_count_prior import EmpiricalCountPrior  # noqa: E402
 from flows.categorical.gumbel_flow import INITIALIZATIONS, GumbelPathConfig  # noqa: E402
 from flows.joint_path import JointCoordinateAtomPath  # noqa: E402
@@ -104,9 +119,18 @@ def parse_args() -> argparse.Namespace:
                              "validation metrics when --validation-batch-size matches training)")
     parser.add_argument("--validation-batch-size", type=int,
                         help="default: the checkpoint's training batch size")
+    parser.add_argument("--skip-validation", action="store_true",
+                        help="sample only, leaving validation_losses null (for sampler sweeps over one checkpoint)")
     parser.add_argument("--reference-molecules", type=int, default=5000)
     parser.add_argument("--tie-tolerance", type=float, default=1e-3)
     parser.add_argument("--time-bins", type=int, default=10)
+    parser.add_argument("--connectivity-thresholds", type=float, nargs="+", default=[1.6, 1.8],
+                        help="distances (Å) at which type-agnostic single-fragment rate is reported")
+    parser.add_argument("--pair-distance-cutoff", type=float, default=2.0,
+                        help="upper distance (Å) for the per-element-pair distance summary")
+    parser.add_argument("--noise-tolerance-sigmas", type=float, nargs="*",
+                        default=[0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.20],
+                        help="Gaussian sigmas (Å) for the reference noise-tolerance ladder; empty to skip")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--output", type=Path, default=PROJECT_ROOT / "outputs" / "phase4" / "joint_eval.json")
     parser.add_argument("--save-samples", type=Path, help="optional .pt file with generated samples (Å)")
@@ -116,6 +140,10 @@ def parse_args() -> argparse.Namespace:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
     if args.seed < 0 or not args.tie_tolerance > 0:
         raise ValueError("seed must be non-negative and tie tolerance positive")
+    if not args.pair_distance_cutoff > 0 or any(value <= 0 for value in args.connectivity_thresholds):
+        raise ValueError("--pair-distance-cutoff and --connectivity-thresholds must be positive")
+    if any(value < 0 for value in args.noise_tolerance_sigmas):
+        raise ValueError("--noise-tolerance-sigmas must be non-negative")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError(f"CUDA device requested but unavailable: {args.device}")
     args.inits = list(dict.fromkeys(args.inits))
@@ -285,6 +313,37 @@ def generate_coordinate_only(model, counts: torch.Tensor, sigma: float, max_atom
     return {"coords": coords, "mask": torch.arange(coords.shape[1])[None, :] < counts[:, None]}
 
 
+def chemistry_report(coords: torch.Tensor, types: torch.Tensor, mask: torch.Tensor, args) -> dict:
+    """Stability, type-agnostic connectivity and per-element-pair distances."""
+    report = stability_summary(coords, types, mask)
+    report["geometric_connectivity"] = {
+        f"{threshold:g}": connectivity_rate(coords, mask, threshold)
+        for threshold in args.connectivity_thresholds
+    }
+    report["pair_distances"] = pair_distance_summary(coords, types, mask, cutoff=args.pair_distance_cutoff)
+    return report
+
+
+def noise_tolerance_ladder(coords: torch.Tensor, types: torch.Tensor, mask: torch.Tensor, args) -> list[dict]:
+    """Stability of the reference geometries under added Gaussian coordinate noise.
+
+    The atom types stay correct and no bond information is used, so this
+    isolates how accurate coordinates must be for the metric to pass.  Reading
+    the model's atom stability off this ladder gives an effective coordinate
+    error in angstrom.
+    """
+    generator = torch.Generator().manual_seed(args.seed)
+    rows = []
+    for sigma in [0.0] + [float(value) for value in args.noise_tolerance_sigmas]:
+        noise = torch.randn(coords.shape, generator=generator, dtype=coords.dtype) * sigma
+        summary = stability_summary(coords + noise * mask.unsqueeze(-1), types, mask)
+        rows.append({"sigma_angstrom": sigma,
+                     "atom_stability": summary["atom_stability"],
+                     "molecule_stability": summary["molecule_stability"],
+                     "connected_rate": summary["connected_rate"]})
+    return rows
+
+
 def matched_count_reference(train_counts: torch.Tensor, counts: torch.Tensor, generator) -> list[int]:
     """Training indices with the same atom-count histogram as ``counts``."""
     indices: list[int] = []
@@ -332,10 +391,14 @@ def main() -> None:
         raise ValueError(f"training counts reach {prior.max_count} > model max_atoms {model_config.max_atoms}")
 
     # ---- 1. validation losses ----
-    val_count = len(val) if args.validation_molecules is None else min(len(val), args.validation_molecules)
-    print(f"Scoring {val_count} validation molecules on fixed draws ...", flush=True)
-    val_molecules = [preprocess_molecule(val[i], training=False) for i in range(val_count)]
-    validation = validation_losses(model, coordinate_model, val_molecules, metadata, train_frequencies, args)
+    validation = None
+    if args.skip_validation:
+        print("Skipping validation losses (--skip-validation).", flush=True)
+    else:
+        val_count = len(val) if args.validation_molecules is None else min(len(val), args.validation_molecules)
+        print(f"Scoring {val_count} validation molecules on fixed draws ...", flush=True)
+        val_molecules = [preprocess_molecule(val[i], training=False) for i in range(val_count)]
+        validation = validation_losses(model, coordinate_model, val_molecules, metadata, train_frequencies, args)
 
     # ---- reference sets ----
     rng = torch.Generator().manual_seed(args.seed)
@@ -344,6 +407,9 @@ def main() -> None:
     ref_coords, ref_types, ref_mask = _reference(train, ref_indices)
     reference_geometry = point_cloud_statistics(ref_coords, ref_mask, geometry)
     reference_neighbours = type_conditioned_neighbours(ref_coords, ref_types, ref_mask)
+    print(f"Scoring chemistry of {len(ref_indices)} reference molecules ...", flush=True)
+    reference_chemistry = chemistry_report(ref_coords, ref_types, ref_mask, args)
+    noise_ladder = noise_tolerance_ladder(ref_coords, ref_types, ref_mask, args)
     matched = matched_count_reference(train_counts, counts, rng)
     _, matched_types, matched_mask = _reference(train, matched)
     reference_diversity = diversity_summary(matched_types, matched_mask)
@@ -375,6 +441,7 @@ def main() -> None:
             "type_conditioned_neighbours": type_conditioned_neighbours(out["coords"], out["types"], out["mask"]),
             "geometry": strip_raw(stats),
             "geometry_vs_reference": compare_to_reference(stats, reference_geometry),
+            "chemistry": chemistry_report(out["coords"], out["types"], out["mask"], args),
         }
     paired = None
     if len(samples) == 2:
@@ -390,8 +457,15 @@ def main() -> None:
     coordinate_only_report = None
     if coordinate_only is not None:
         stats = point_cloud_statistics(coordinate_only["coords"], coordinate_only["mask"], geometry)
-        coordinate_only_report = {"geometry": strip_raw(stats),
-                                  "geometry_vs_reference": compare_to_reference(stats, reference_geometry)}
+        # No atom types, so only the type-agnostic connectivity applies here.
+        coordinate_only_report = {
+            "geometry": strip_raw(stats),
+            "geometry_vs_reference": compare_to_reference(stats, reference_geometry),
+            "geometric_connectivity": {
+                f"{threshold:g}": connectivity_rate(coordinate_only["coords"], coordinate_only["mask"], threshold)
+                for threshold in args.connectivity_thresholds
+            },
+        }
 
     report = {
         "checkpoint": str(args.checkpoint),
@@ -423,6 +497,8 @@ def main() -> None:
             "geometry": strip_raw(reference_geometry),
             "type_conditioned_neighbours": reference_neighbours,
             "matched_count_diversity": reference_diversity,
+            "chemistry": reference_chemistry,
+            "noise_tolerance": noise_ladder,
         },
         "generated": results,
         "paired_inits": paired,
@@ -438,16 +514,27 @@ def main() -> None:
                     "coordinate_only": coordinate_only}, args.save_samples)
 
     # ---- console summary ----
-    overall = validation["overall"]
-    print(f"\nValidation ({validation['molecules']} molecules, fixed draws)")
-    print(f"  coord MSE: joint {overall['coord']:.4f}"
-          + (f" | coordinate-only {overall['coord_coordinate_only']:.4f}" if "coord_coordinate_only" in overall else ""))
-    print(f"  atom CE:   joint {overall['atom']:.4f} | own-state posterior {overall['atom_own_state_posterior']:.4f}"
-          f" | marginal {overall['atom_marginal']:.4f} | accuracy {overall['atom_accuracy']:.4f}")
-    print("  by t:   " + " ".join(f"[{row['t_low']:.1f}) c={_fmt(row['coord'], 2)} a={_fmt(row['atom'], 2)}"
-                                   for row in validation["by_time"]))
+    if validation is not None:
+        overall = validation["overall"]
+        print(f"\nValidation ({validation['molecules']} molecules, fixed draws)")
+        print(f"  coord MSE: joint {overall['coord']:.4f}"
+              + (f" | coordinate-only {overall['coord_coordinate_only']:.4f}"
+                 if "coord_coordinate_only" in overall else ""))
+        print(f"  atom CE:   joint {overall['atom']:.4f} | own-state posterior "
+              f"{overall['atom_own_state_posterior']:.4f}"
+              f" | marginal {overall['atom_marginal']:.4f} | accuracy {overall['atom_accuracy']:.4f}")
+        print("  by t:   " + " ".join(f"[{row['t_low']:.1f}) c={_fmt(row['coord'], 2)} a={_fmt(row['atom'], 2)}"
+                                      for row in validation["by_time"]))
     print(f"\nTrain atom-type frequencies: "
           + " ".join(f"{s}={p:.3f}" for s, p in zip(ATOM_SYMBOLS, train_frequencies.tolist())))
+    print(f"\nReference chemistry ({reference_chemistry['molecules']} train molecules, metric calibration):"
+          f" atom {reference_chemistry['atom_stability']:.3f} | molecule "
+          f"{reference_chemistry['molecule_stability']:.3f} | connected {reference_chemistry['connected_rate']:.3f}")
+    if len(noise_ladder) > 1:
+        print("Noise tolerance of the reference geometries (true types, no bond information):")
+        print("  " + " ".join(f"σ={row['sigma_angstrom']:.2f}:{row['atom_stability']:.3f}/"
+                              f"{row['molecule_stability']:.3f}" for row in noise_ladder))
+        print("  (σ Å : atom stability / molecule stability — read the model's atom stability off this ladder)")
     print(f"Matched-count training reference: {reference_diversity['distinct_compositions']} distinct compositions"
           f" of {reference_diversity['samples']} (excess over counts "
           f"{reference_diversity['excess_distinct_compositions']}), within-count modal share "
@@ -472,12 +559,30 @@ def main() -> None:
         vs = value["geometry_vs_reference"]
         print(f"  geometry pass {checks['all_pass_rate']:.3f} | W1 pair {vs['pair_distance']['wasserstein_1']:.3f}"
               f" | TV NN {vs['nearest_neighbour_distance']['total_variation']:.3f} | {value['seconds']:.0f}s")
+        chemistry = value["chemistry"]
+        print(f"  stability: atom {chemistry['atom_stability']:.3f} | molecule {chemistry['molecule_stability']:.4f}"
+              f" | connected {chemistry['connected_rate']:.3f}"
+              f" | H parity {chemistry['hydrogen_parity_rate']:.3f}"
+              f" | over/under-valent {chemistry['over_valent_atom_fraction']:.3f}/"
+              f"{chemistry['under_valent_atom_fraction']:.3f}")
+        print("  single fragment at: "
+              + " ".join(f"{t}Å={r:.3f}" for t, r in chemistry["geometric_connectivity"].items()))
+        print("  pair distances (median [q25-q75] Å, reference in brackets):")
+        for pair, stats_pair in list(chemistry["pair_distances"].items())[:6]:
+            ref_pair = reference_chemistry["pair_distances"].get(pair)
+            reference_text = (f"  ref {ref_pair['median']:.3f} [{ref_pair['q25']:.3f}-{ref_pair['q75']:.3f}]"
+                              if ref_pair else "  ref n/a")
+            print(f"    {pair:>5s} {stats_pair['median']:.3f} "
+                  f"[{stats_pair['q25']:.3f}-{stats_pair['q75']:.3f}]"
+                  f" x{stats_pair['per_molecule']:.2f}/mol{reference_text}")
     if coordinate_only_report is not None:
         checks = coordinate_only_report["geometry"]["checks"]
         vs = coordinate_only_report["geometry_vs_reference"]
         print(f"\ncoordinate-only: geometry pass {checks['all_pass_rate']:.3f}"
               f" | W1 pair {vs['pair_distance']['wasserstein_1']:.3f}"
               f" | TV NN {vs['nearest_neighbour_distance']['total_variation']:.3f}")
+        print("  single fragment at: "
+              + " ".join(f"{t}Å={r:.3f}" for t, r in coordinate_only_report["geometric_connectivity"].items()))
     if paired is not None:
         print(f"\nPaired {paired['inits'][0]} vs {paired['inits'][1]}: identical atoms "
               f"{paired['identical_atom_fraction']:.3f}, sequences {paired['identical_sequence_fraction']:.3f}, "

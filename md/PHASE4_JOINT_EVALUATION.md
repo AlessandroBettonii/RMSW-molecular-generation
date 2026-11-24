@@ -1,8 +1,10 @@
 # Phase 4 — Joint coordinate and atom-type generation
 
-**Status:** implemented and tested. One short local joint training run is complete (§3). The two Phase 4 measurements — the paired coordinate comparison and the both-`init` diversity test — are **pending** the cluster jobs in §4. No local sampling evaluation was run.
+**Status:** complete. Both Phase 4 questions are answered by the cluster run in §4: joint training does not destabilize either modality (it improves the coordinates), and the `1/K` start does not collapse but does lose the heteroatoms. The short local run is kept in §3 as the development record.
 **Date:** 2026-11-24
 **Scope:** coordinates and atom types only. Charges and bonds are Phase 5; RDKit reconstruction and chemical validity are Phase 6. Nothing here is a claim about chemical validity.
+
+> **The samples are not chemically valid.** The Phase 4 questions are about training stability and diversity, and the answers below are favourable, but the same checkpoint has an EDM molecule stability of 0.000. That measurement, its diagnosis and the parameter changes it motivates are in [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md). Read it before treating any number here as a quality result.
 
 ## 1. Questions
 
@@ -73,12 +75,89 @@ What this shows and what it does not:
 - **Atom loss.** On a 300-molecule validation subset, the context-free reference losses measured in the smoke evaluation were **1.135** (marginal: predict training frequencies) and **0.571** (own-state posterior: exact Bayes using only that atom's noisy state). The trained model's **0.421** is below both. Within the precision of a 300-molecule estimate of the references, the atom head is using molecular context. `scripts/evaluate_joint.py` computes all three on the same draws over the full validation split, with a breakdown by `t`.
 - **Nothing here measures sample diversity.** No sampling was run on this checkpoint.
 
-## 4. Pending measurements (cluster)
+## 4. Cluster measurements (complete)
 
-| Job | Produces |
+| Job | Produced |
 | --- | --- |
-| `sbatch jobs/joint_train.slurm` | Joint model with the coordinate **release recipe** (batch 32, LR 1e-4, 93,750 steps, seed 0) → `checkpoints/joint/coord_atom_B32_3M/`. Same seed and batch size mean the same data order, model init, validation batches and validation `(t, z)`. Its validation coordinate loss is therefore paired with the release checkpoint's 1.0751. |
-| `sbatch jobs/joint_eval.slurm [joint.pt [coordinate.pt]]` | `outputs/phase4/<run>_eval.json` and samples. Defaults: the job above vs `checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt`; 2,000 samples, 100 steps, both `init` values. |
+| `sbatch jobs/joint_train.slurm` | Joint model with the coordinate **release recipe** (batch 32, LR 1e-4, 93,750 steps, seed 0) → `checkpoints/joint/coord_atom_B32_3M/`, `best.pt` at 93,713 steps (31 epochs), validation total 1.4196. Log: `logs/phase4/coord_atom_B32_3M.log`. |
+| `sbatch jobs/joint_eval.slurm` | `outputs/phase4/coord_atom_B32_3M_eval.json` and `..._samples.pt` against `checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt`; 2,000 samples, 100 steps, both `init` values. |
+
+### 4.1 Validation on fixed draws (19,835 molecules)
+
+| Quantity | Joint | Reference |
+| --- | --- | --- |
+| Coordinate MSE | **1.0310** | 1.0751 (coordinate-only, identical `(t, z)`) |
+| Atom CE | **0.3887** | 0.5250 own-state posterior, 1.1057 marginal |
+| Atom accuracy | 0.8479 | — |
+
+Both answers Phase 4 asked for:
+
+- **Joint training does not destabilize the coordinates — it helps them.** On draws that
+  are paired term by term with the release checkpoint's, the joint model is 0.044 better
+  at the same budget, seed and batch size. The categorical modality is not competing with
+  the coordinate objective.
+- **The atom head uses molecular context.** 0.3887 is below the own-state posterior
+  (0.5250), the exact Bayes loss available to a denoiser that sees only that atom's own
+  noisy state. Measured on the full split, not the 300-molecule subset of §3.
+
+The overall numbers reproduce the checkpoint's own validation metrics to 1e-10, which is
+the intended consistency check.
+
+### 4.2 Both starts, paired (2,000 samples, 100 steps)
+
+| | `gumbel` | `uniform` | Matched-count train reference |
+| --- | --- | --- | --- |
+| Atom-type TV to train | 0.059 | 0.124 | 0 |
+| N frequency (train 0.057) | 0.032 | **0.005** | — |
+| O frequency (train 0.077) | 0.044 | **0.005** | — |
+| Distinct compositions | 366 | 186 | 227 |
+| Excess over atom counts | 345 | 165 | 206 |
+| Within-count modal share | 0.211 | 0.385 | 0.319 |
+| Distinct sequences | 2,000 | 1,998 | 1,272 |
+| Modal composition | C7H11O (4.2%) | C8H11 (5.5%) | C7H10O2 (5.5%) |
+| Endpoint margin (mean / median) | 0.421 / 0.490 | 0.336 / 0.372 | — |
+| Near-ties below 1e-3 | 19 (5e-4) | 30 (8e-4) | — |
+| `SIMPLEXPROJ` activations | 0 | 0 | — |
+| Max tangency error | 0 | 0 | — |
+| Wall clock | 8.1 s | 8.1 s | — |
+
+Paired across the two starts: identical atoms 0.541, identical sequences 0.0005,
+identical compositions 0.069.
+
+Open item 2 of [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md) is
+answered, and the answer is mixed:
+
+- **`uniform` does not collapse.** Its within-count modal share is 0.385 against the
+  training reference's 0.319, and it produces 165 excess compositions. Coordinate and
+  count context *do* supply per-sample diversity from a `1/K` start with a trained,
+  input-sensitive denoiser. The replicator collapse seen in Phase 3 and in the smoke
+  checkpoint was a property of input-insensitive denoisers, as the argument predicted.
+- **But `uniform` distorts the type distribution badly.** N and O both fall to 0.005,
+  roughly an order of magnitude below their training frequencies, so it generates
+  essentially hydrocarbons; its TV is more than double `gumbel`'s. The `gumbel` start is
+  also skewed (N 0.032, O 0.044) but far less so.
+
+So the original point 6 claim holds in its *diversity* reading and fails in its
+*distribution* reading. The `gumbel` default stays, now on measured grounds rather than
+as a precaution. The paired figures show how much the start matters: the two starts agree
+on 0.541 of individual atoms but on only 0.0005 of whole sequences, so per-atom agreement
+is near chance-level given the type skew, and essentially no molecule survives the change
+of start unchanged.
+
+### 4.3 Geometry
+
+| | `gumbel` | `uniform` | Coordinate-only |
+| --- | --- | --- | --- |
+| Geometry checks `all_pass_rate` | 0.982 | 0.977 | 0.989 |
+| Pair-distance W1 to QM9 | 0.026 | 0.028 | 0.041 |
+| Nearest-neighbour TV | 0.310 | 0.305 | 0.353 |
+| Radius-of-gyration W1 | 0.017 | 0.023 | 0.030 |
+
+The joint model's pooled geometry is *closer* to QM9 than the coordinate-only model's on
+all four, consistent with §4.1. H's nearest neighbour is another H for 0.110 of
+hydrogens (`gumbel`) against 0.000 in QM9 — the first visible sign of the chemistry
+problem, and the thread followed in
+[`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md).
 
 `jobs/joint_eval.slurm` also accepts the local checkpoint (`checkpoints/phase4-local/joint_B32_15k/best.pt`, after copying it to the cluster). Its coordinate comparison against the release checkpoint would not be budget-matched.
 
@@ -98,13 +177,21 @@ What this shows and what it does not:
 
 ### How to read the diversity result
 
+The criteria this was judged against, stated before the run:
+
 - If `init="uniform"` gives a within-count modal share near the training reference, and many excess compositions, then the count and coordinate context supply diversity from `1/K`. In that case point 6's original claim held for this model.
 - If `"uniform"` collapses (modal share near 1, few excess compositions) while `"gumbel"` does not, the stochastic start is doing the work.
 - If both collapse, the atom head is insensitive to its input. This is the replicator case shown by the smoke checkpoint and by `test_a_near_constant_denoiser_collapses_from_either_start`, and it is a model problem, not a start problem.
 
+**Outcome: the first case**, on diversity. Neither start collapses; `uniform`'s modal
+share (0.385) is close to the reference (0.319) and it yields 165 excess compositions.
+The criteria did not anticipate the type-distribution axis, on which `uniform` fails
+(§4.2), so the full verdict is "diverse but mis-distributed" rather than any of the
+three.
+
 ## 5. Open items
 
-1. Run §4 and fill in this record; then close open item 2 of [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md).
-2. **Float32 tangency assertion at scale.** `euler_step` raises if `|sum u| > 1e-6` in float32 (the plan's tolerance). Phase 3 measured up to 8.3e-7 on small synthetic batches. Molecule-scale sampling (about 18k atom variables per step) has not been run with a trained model, so the margin is unknown. If the evaluation stops on this assertion, it is float32 rounding near the threshold, not a model error. The fix would be a dtype-aware relative tolerance or a float64 categorical update (CPU/CUDA only; MPS has no float64), recorded as a deviation.
+1. ~~Run §4 and fill in this record; then close open item 2 of [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md).~~ **Done (2026-11-24):** §4 holds the measurements and that open item is answered there. The follow-up work moved to [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md) §6, which is where the next runs are defined.
+2. ~~**Float32 tangency assertion at scale.**~~ **Resolved (2026-11-24).** `euler_step` raises if `|sum u| > 1e-6` in float32 (the plan's tolerance), and Phase 3 had only measured up to 8.3e-7 on small synthetic batches. The cluster run sampled 35,978 atom variables per step for 100 steps from both starts without the assertion firing: `max_tangency_error` and `projection_activations` are both 0 in `outputs/phase4/coord_atom_B32_3M_eval.json`. Local CPU runs of the same sampler report ≈2e-7, so the margin is comfortable at molecule scale and no dtype-aware tolerance is needed. Phase 5 should re-check it once bonds add `[B,N,N,5]` categorical variables, which is a much larger simplex count.
 3. **Throughput.** On MPS a training step took ≈0.21 s, against ≈0.09 s for a bare forward/backward of the same size. The gap is mostly per-step host syncs in the model's input validation (count/mask equality, bond symmetry `allclose` on `[B,N,N,5]`) and in loss logging. This matters less on CUDA but is worth a look before Phase 5 adds real bond features.
 4. **Model inputs.** Phase 4 passes `charge_features=None` and zero bond features, so the charge and bond input projections and heads receive no gradient. Phase 5 turns them on.
