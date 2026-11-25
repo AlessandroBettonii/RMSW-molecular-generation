@@ -3,7 +3,8 @@
 **Status:** measured. The `coord_atom_B32_3M` samples are **not chemically valid**: EDM
 molecule stability is 0.000, against 0.952 for QM9 itself. The cause is diagnosed as
 coordinate **precision**, not the absent bond and charge heads, and not a defect in the
-architecture or the flow-matching implementation.
+architecture or the flow-matching implementation. The step sweep in §7 adds one more
+thing it is not: Euler discretization.
 **Date:** 2026-11-24
 **Inputs:** `outputs/phase4/coord_atom_B32_3M_eval.json` and `..._samples.pt`, from
 `jobs/joint_eval.slurm` on `checkpoints/joint/coord_atom_B32_3M/best.pt` (93,713 steps)
@@ -298,6 +299,8 @@ losses do not depend on the sampler.
 Improving with steps ⇒ part of it is the integrator, and the release step count should
 rise.
 
+**Answered: see §7.** It is flat.
+
 ### 6.4 Before spending GPU-days: the memorization check
 
 → `jobs/joint_overfit_check.slurm` trains on 256 molecules until the training loss is
@@ -307,14 +310,142 @@ path, objective or sampler that no budget or capacity can fix; high stability co
 the architecture and flow are sound and the B32_3M result is a scale problem. It costs
 minutes, and it is the single most informative run of the four.
 
-## 7. Open items
+## 7. Measured: the integrator is not the cause (answers §6.3)
 
-1. **Run §6.4 first**, then §6.3 (minutes), then §6.1 and §6.2 (hours to days).
+**Date:** 2026-11-24. **Source:** `jobs/joint_sample_steps.slurm` with no checkpoint
+argument, so the default `checkpoints/joint/coord_atom_B32_3M/best.pt` — the same
+checkpoint as §3. 2,000 samples per (step count, `init`), both `init` values, seed 0.
+The sampling seeds do not depend on `--steps`, so every row below draws the same atom
+counts and the same coordinate prior noise and the comparison is paired.
+
+| Steps | `init` | Atom stability | Molecule stability | One fragment @1.6 Å | C-H IQR (Å) |
+| --- | --- | --- | --- | --- | --- |
+| 100 | `gumbel` | 0.593 | 0.0000 | 0.545 | 0.229 |
+| 250 | `gumbel` | 0.602 | 0.0005 | 0.554 | 0.201 |
+| 500 | `gumbel` | 0.606 | 0.0005 | 0.556 | 0.194 |
+| 1000 | `gumbel` | 0.607 | 0.0005 | 0.553 | 0.189 |
+| 100 | `uniform` | 0.633 | 0.0005 | 0.608 | 0.161 |
+| 250 | `uniform` | 0.641 | 0.0005 | 0.619 | 0.131 |
+| 500 | `uniform` | 0.645 | 0.0005 | 0.618 | 0.124 |
+| 1000 | `uniform` | 0.645 | 0.0005 | 0.620 | 0.120 |
+
+The 100-step rows reproduce §3 and §4.2 exactly — atom 0.593, one-fragment 0.545 and a
+C-H IQR of 1.310 − 1.081 = 0.229 Å for `gumbel` — which confirms the sweep ran on the
+checkpoint and seeds this document already records, and that the evaluation is
+reproducible across runs.
+
+**Read it as: flat.** A 10× increase in step count moves atom stability by 0.014
+(`gumbel`) and 0.012 (`uniform`), and molecule stability not at all. Both curves are
+converged by 500 steps; 500 → 1000 changes nothing beyond the third decimal. Per §6.3's
+own criterion, **the error is in the model**, and training budget (§6.1) and model
+capacity (§6.2) are the remaining levers.
+
+Three things not to over-read:
+
+- **Molecule stability 0.0005 of 2,000 samples is one molecule.** It is not an
+  improvement on the 0.0000 at 100 steps; both are zero.
+- **The C-H spread does genuinely tighten** — `uniform` 0.161 → 0.120 Å, `gumbel`
+  0.229 → 0.189 Å — so more steps do reduce discretization error in the local geometry.
+  It is nowhere near enough. QM9's C-H IQR is 0.006 Å (§4.2), so the best row here is
+  still about 20× too wide, against roughly 27× at 100 steps. Discretization is a small
+  constant term on top of a much larger model error.
+- **The `uniform` column is not a reason to change the default.** It leads on every
+  metric in this table, but §4.2 records that `uniform` drops N and O to 0.005 each, so
+  these samples are almost entirely C and H; a set with few heteroatoms has fewer ways
+  to violate a valence, which would inflate exactly these numbers. That reading is
+  consistent with the two measurements but was not tested directly here. `gumbel`
+  remains the default on the grounds given in
+  [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md).
+
+**Decision:** keep the release step count at **100**, or 250 if the slightly tighter
+spread is wanted at negligible cost. 1,000 steps buys nothing for 10× the sampling time.
+Step count is no longer a variable worth sweeping on later checkpoints; it should be
+held at the release value so that budget and capacity runs stay comparable to §3.
+
+The four reports are `outputs/phase4/coord_atom_B32_3M_steps{100,250,500,1000}.json` on
+the cluster. `outputs/` is gitignored (open item 6), so they are untracked unless
+force-added.
+
+## 8. Measured: the memorization check, first run — inconclusive (§6.4)
+
+**Date:** 2026-11-24. **Source:** `jobs/joint_overfit_check.slurm` as first written: the
+first 256 training molecules, 20,000 optimizer steps at batch 32 and learning rate 3e-4
+(about 2,500 epochs), the baseline 4-layer / 128-wide EGNN, then 500 `gumbel` samples at
+500 steps from `last.pt`. Report: `outputs/phase4/joint_overfit_256_eval.json` on the
+cluster.
+
+| | Train loss | coord | atom |
+| --- | --- | --- | --- |
+| epoch 20 | 2.344 | 1.241 | 1.103 |
+| epoch 2000 | 1.233 | 0.815 | 0.418 |
+
+| Samples (sizes from the full split) | Value | QM9 reference |
+| --- | --- | --- |
+| Atom stability | 0.460 | 0.993 |
+| Molecule stability | 0.0020 | 0.950 |
+| Connected (bond graph) | 0.020 | 1.000 |
+| C-H median [IQR] (Å) | 1.214 [1.098-1.528] | 1.094 [1.091-1.097] |
+| H-N median [IQR] (Å) | 1.272 [1.089-1.624] | 1.013 [1.008-1.018] |
+| H with an H as nearest neighbour | 0.162 | 0.000 |
+
+**This does not answer §6.4,** for two independent reasons.
+
+1. **The samples were mostly sizes the model never trained on.** QM9's training file is
+   ordered roughly by size, so the first 256 molecules have 3-20 atoms (mean 11.6),
+   against 3-29 (mean 18.0) for the full split, which the evaluation drew counts from.
+   Measured against the full-split size distribution: 34.6% of samples requested a size
+   absent from the subset, 20.8% one larger than any subset molecule, and only 29.7% a
+   size with at least 10 training examples. An overfit model asked for molecules larger
+   than any it has seen is being tested on extrapolation, not memorization. Stability
+   below the full-data model's 0.593 fits that reading, but does not rule out a defect.
+2. **Memorization was never established.** The final training loss, 1.233, is not near
+   zero, but neither should it be: the flow-matching loss has a positive floor at small
+   `t`, where the noisy state does not determine which molecule (or which rotation of it)
+   it will become. "Train until the loss is near zero" (§6.4) was the wrong criterion.
+   The right one is the per-time loss on the training molecules at large `t`, where the
+   deterministic path (`x_t = (1-t) z + t x`) leaves no irreducible variance once `x_t`
+   identifies the molecule. The first run did not report it.
+
+**Changed in response:** `scripts/evaluate_joint.py` takes `--train-subset N`, which
+restricts the atom-count prior, the class frequencies and every reference set to the
+first N training molecules — the same selection as `--max-train-molecules N` — and
+`--validation-split train`, which prints the per-time losses on those molecules. On the
+256-molecule subset the reference itself scores atom 0.989 / molecule 0.961, so the
+metric has a real ceiling there. The job runs both, and `EVAL_ONLY=1` re-scores the
+existing `last.pt` without retraining.
+
+**How to read the re-run** (`EVAL_ONLY=1 sbatch jobs/joint_overfit_check.slurm`). For
+scale, the full-data B32_3M model's validation coordinate loss is 0.623 at `t` in
+[0.8, 0.9) and 0.453 at [0.9, 1).
+
+- **Late-`t` coordinate loss far below those, stability near the subset reference:** the
+  path, objective and sampler are sound; B32_3M is a scale problem, and §6.1 / §6.2 are
+  worth their GPU time.
+- **Late-`t` loss far below those, stability still near zero:** the model fits its
+  targets but samples do not land on them, which points at the sampler or the path.
+  That is a defect, and budget or capacity will not fix it.
+- **Late-`t` loss not far below those:** the model has not memorized, so the check still
+  cannot decide. Make memorization easier before reading stability: fewer molecules
+  (`MOLECULES=32`) or more steps.
+
+## 9. Open items
+
+1. ~~**Run §6.4 first**, then §6.3 (minutes), then §6.1 and §6.2 (hours to days).~~
+   **§6.3 is done (2026-11-24):** the result is §7, and it is flat, so the step count is
+   settled and closed. **§6.4's first run is recorded in §8 and is inconclusive:** its
+   samples were mostly sizes outside the 256-molecule training subset, and it did not
+   report the per-time training loss that shows memorization. The fixed evaluation is
+   `EVAL_ONLY=1 sbatch jobs/joint_overfit_check.slurm`. It is still the result that
+   decides whether §6.1 and §6.2 are worth GPU-days. The §6.1 budget run
+   (`joint_train_scaled.slurm`, default 4/128 at 937,500 steps) was already submitted
+   before this was known.
 2. **Re-run `jobs/joint_eval.slurm`** on any new checkpoint: it now reports stability,
    type-agnostic connectivity, per-element-pair distances and the noise ladder, so the
    comparison against this record is direct.
 3. **Record the numbers here** when they land, as a new section rather than by editing
-   §3, so the B32_3M row stays on the record.
+   §3, so the B32_3M row stays on the record. §7 is the first of those sections; add
+   later runs the same way, each as its own numbered section, renumbering this open-items
+   section so it stays last.
 4. **The polar-hydrogen and heteroatom defects (§4.2)** are specific enough to track
    per iteration. If they survive a budget and capacity increase, revisit the
    one-hot-ness of the categorical state at `t=1` (§4.3).

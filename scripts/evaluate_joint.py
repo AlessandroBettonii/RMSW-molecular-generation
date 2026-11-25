@@ -121,6 +121,13 @@ def parse_args() -> argparse.Namespace:
                         help="default: the checkpoint's training batch size")
     parser.add_argument("--skip-validation", action="store_true",
                         help="sample only, leaving validation_losses null (for sampler sweeps over one checkpoint)")
+    parser.add_argument("--train-subset", type=int,
+                        help="use only the first N training molecules -- the same molecules "
+                             "train_joint_baseline.py --max-train-molecules N trains on -- for the atom-count "
+                             "prior, the class frequencies and every reference set (default: the full split)")
+    parser.add_argument("--validation-split", choices=("val", "train"), default="val",
+                        help="split the fixed-draw losses are scored on; 'train' with --train-subset gives the "
+                             "per-time loss on the molecules an overfit run memorized")
     parser.add_argument("--reference-molecules", type=int, default=5000)
     parser.add_argument("--tie-tolerance", type=float, default=1e-3)
     parser.add_argument("--time-bins", type=int, default=10)
@@ -138,6 +145,8 @@ def parse_args() -> argparse.Namespace:
     for name in ("num_samples", "steps", "batch_size", "reference_molecules", "time_bins"):
         if getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    if args.train_subset is not None and args.train_subset < 1:
+        raise ValueError("--train-subset must be positive")
     if args.seed < 0 or not args.tie_tolerance > 0:
         raise ValueError("seed must be non-negative and tie tolerance positive")
     if not args.pair_distance_cutoff > 0 or any(value <= 0 for value in args.connectivity_thresholds):
@@ -398,6 +407,13 @@ def main() -> None:
 
     print("Loading QM9 train/val splits ...", flush=True)
     train = load_qm9_split("train", args.data_dir)
+    if args.train_subset is not None:
+        # Same selection as train_joint_baseline.py's --max-train-molecules: the
+        # first N in file order.  QM9's file order is roughly by size, so this is
+        # a small-molecule subset, and sampling sizes from the full split would
+        # ask an overfit model for molecules it never saw.
+        train = [train[i] for i in range(min(len(train), args.train_subset))]
+        print(f"Training reference restricted to the first {len(train)} molecules (--train-subset).", flush=True)
     val = load_qm9_split("val", args.data_dir)
     train_classes = [_atom_classes(train[i]) for i in range(len(train))]
     train_counts = torch.tensor([c.numel() for c in train_classes])
@@ -412,9 +428,10 @@ def main() -> None:
     if args.skip_validation:
         print("Skipping validation losses (--skip-validation).", flush=True)
     else:
-        val_count = len(val) if args.validation_molecules is None else min(len(val), args.validation_molecules)
-        print(f"Scoring {val_count} validation molecules on fixed draws ...", flush=True)
-        val_molecules = [preprocess_molecule(val[i], training=False) for i in range(val_count)]
+        source = val if args.validation_split == "val" else train
+        val_count = len(source) if args.validation_molecules is None else min(len(source), args.validation_molecules)
+        print(f"Scoring {val_count} {args.validation_split} molecules on fixed draws ...", flush=True)
+        val_molecules = [preprocess_molecule(source[i], training=False) for i in range(val_count)]
         validation = validation_losses(model, coordinate_model, val_molecules, metadata, train_frequencies, args)
 
     # ---- reference sets ----
@@ -510,10 +527,13 @@ def main() -> None:
         "torch_version": torch.__version__,
         "python_version": platform.python_version(),
         "count_prior": prior.to_dict(),
+        # null = full training split; N = the first N molecules, as trained on with --max-train-molecules N.
+        "train_subset": args.train_subset,
         "train_atom_type_frequencies": dict(zip(ATOM_SYMBOLS, train_frequencies.tolist())),
+        "validation_split": None if validation is None else args.validation_split,
         "validation_losses": validation,
         "reference": {
-            "split": "train",
+            "split": "train" if args.train_subset is None else f"train[:{len(train)}]",
             "geometry_molecules": len(ref_indices),
             "geometry": strip_raw(reference_geometry),
             "type_conditioned_neighbours": reference_neighbours,
@@ -537,7 +557,8 @@ def main() -> None:
     # ---- console summary ----
     if validation is not None:
         overall = validation["overall"]
-        print(f"\nValidation ({validation['molecules']} molecules, fixed draws)")
+        print(f"\nFixed-draw losses on the {args.validation_split} split "
+              f"({validation['molecules']} molecules)")
         print(f"  coord MSE: joint {overall['coord']:.4f}"
               + (f" | coordinate-only {overall['coord_coordinate_only']:.4f}"
                  if "coord_coordinate_only" in overall else ""))
