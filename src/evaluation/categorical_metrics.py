@@ -200,15 +200,170 @@ def type_conditioned_neighbours(coords: torch.Tensor, classes: torch.Tensor, ato
     return result
 
 
+# --------------------------------------------
+# Phase 5: formal charges and bonds
+# --------------------------------------------
+
+CHARGE_SYMBOLS = ("-1", "0", "+1")  # class order of qm9_preprocessing.CHARGE_VALUES
+CHARGE_VALUES = (-1, 0, 1)
+BOND_SYMBOLS = ("NO_BOND", "SINGLE", "DOUBLE", "TRIPLE", "AROMATIC")
+
+
+def upper_valid_pairs(atom_mask: torch.Tensor) -> torch.Tensor:
+    """``[B,N,N]`` canonical pairs ``i < j`` of real atoms: the bond-variable denominator.
+
+    The same set the training loss and the sampler use, so generated and
+    training bond frequencies are over the same denominator.
+    """
+    if atom_mask.ndim != 2 or atom_mask.dtype != torch.bool:
+        raise ValueError("atom_mask must be bool with shape [B,N]")
+    n = atom_mask.shape[1]
+    upper = torch.ones((n, n), dtype=torch.bool, device=atom_mask.device).triu(diagonal=1)
+    return atom_mask[:, :, None] & atom_mask[:, None, :] & upper[None]
+
+
+def bond_class_counts(bonds: torch.Tensor, atom_mask: torch.Tensor,
+                      num_classes: int = len(BOND_SYMBOLS)) -> torch.Tensor:
+    """``[K]`` int64 count of each bond class over canonical valid pairs ``i < j``.
+
+    Each unordered pair is counted once; the diagonal (whose label ``0`` is a
+    schema placeholder) and padded pairs never enter.
+    """
+    if bonds.ndim != 3 or bonds.shape[1] != bonds.shape[2] or atom_mask.shape != bonds.shape[:2]:
+        raise ValueError("bonds must be [B,N,N] with a [B,N] atom_mask")
+    values = bonds[upper_valid_pairs(atom_mask)].long().cpu()
+    if values.numel() and bool(((values < 0) | (values >= num_classes)).any()):
+        raise ValueError(f"bond classes on valid pairs must be in [0, {num_classes})")
+    return torch.bincount(values, minlength=num_classes)
+
+
+def bonded_frequencies(bond_counts: torch.Tensor) -> torch.Tensor | None:
+    """Bond-class frequencies among bonded pairs only (class 0 dropped, renormalized)."""
+    bonded = bond_counts[1:].to(torch.float64)
+    return None if float(bonded.sum()) <= 0 else bonded / bonded.sum()
+
+
+def entropy(p: torch.Tensor) -> float:
+    """Shannon entropy in nats; the cross-entropy of a predictor that outputs ``p`` everywhere."""
+    p = p.double()
+    nonzero = p[p > 0]
+    return float(-(nonzero * nonzero.log()).sum())
+
+
+def recall_precision(predicted: torch.Tensor, labels: torch.Tensor, mask: torch.Tensor,
+                     symbols: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """Per-class recall and precision of ``predicted`` against ``labels`` on ``mask``.
+
+    Accuracy is uninformative for these fields (a constant ``NO_BOND`` head
+    scores 88 %, a constant-neutral charge head 98.5 %), so the verdict on the
+    charge and bond heads comes from the rare classes' recall and precision.
+    ``None`` marks a class with no support (recall) or no predictions (precision).
+    """
+    if predicted.shape != labels.shape or mask.shape != labels.shape or mask.dtype != torch.bool:
+        raise ValueError("predicted, labels and mask must share a shape, with a bool mask")
+    p, y = predicted[mask].long().cpu(), labels[mask].long().cpu()
+    result: dict[str, dict[str, Any]] = {}
+    for index, symbol in enumerate(symbols):
+        support, predicted_count = int((y == index).sum()), int((p == index).sum())
+        hits = int(((p == index) & (y == index)).sum())
+        result[symbol] = {
+            "support": support,
+            "predicted": predicted_count,
+            "recall": hits / support if support else None,
+            "precision": hits / predicted_count if predicted_count else None,
+        }
+    return result
+
+
+def charge_element_breakdown(atom_types: torch.Tensor, charges: torch.Tensor, atom_mask: torch.Tensor,
+                             symbols: Sequence[str] = ATOM_SYMBOLS) -> dict[str, int]:
+    """Counts of charged atoms by element and sign, e.g. ``{"N+": 15612, "N-": 5953, ...}``.
+
+    Charge classes follow ``CHARGE_VALUES``: class 0 is ``-1``, class 2 is ``+1``.
+    """
+    _validate(atom_types, atom_mask)
+    if charges.shape != atom_types.shape:
+        raise ValueError("charges must have the shape of atom_types")
+    types, values = atom_types[atom_mask].long().cpu(), charges[atom_mask].long().cpu()
+    out: dict[str, int] = {}
+    for class_id, symbol in enumerate(symbols):
+        for charge_class, sign in ((2, "+"), (0, "-")):
+            count = int(((types == class_id) & (values == charge_class)).sum())
+            if count:
+                out[f"{symbol}{sign}"] = count
+    return dict(sorted(out.items(), key=lambda item: -item[1]))
+
+
+def charge_summary(atom_types: torch.Tensor, charges: torch.Tensor, atom_mask: torch.Tensor,
+                   reference_frequencies: torch.Tensor | None = None) -> dict[str, Any]:
+    """Generated charge distribution over real atoms, per-element breakdown and TV to a reference."""
+    counts = class_counts(charges, atom_mask, num_classes=len(CHARGE_SYMBOLS))
+    freqs = frequencies(counts)
+    charged = atom_mask & (charges != CHARGE_VALUES.index(0))
+    result: dict[str, Any] = {
+        "counts": dict(zip(CHARGE_SYMBOLS, counts.tolist())),
+        "frequencies": dict(zip(CHARGE_SYMBOLS, freqs.tolist())),
+        "by_element": charge_element_breakdown(atom_types, charges, atom_mask),
+        "molecules_with_a_charged_atom": float(charged.any(dim=1).double().mean()),
+        "net_charge_zero_rate": float(
+            (torch.tensor(CHARGE_VALUES, device=charges.device)[charges.long().clamp(0, 2)] * atom_mask)
+            .sum(dim=1).eq(0).double().mean()
+        ),
+    }
+    if reference_frequencies is not None:
+        result["tv_to_reference"] = total_variation(freqs, reference_frequencies)
+    return result
+
+
+def bond_summary(bonds: torch.Tensor, atom_mask: torch.Tensor,
+                 reference_frequencies: torch.Tensor | None = None) -> dict[str, Any]:
+    """The two bond tables of ``md/PHASE5_PLAN.md`` §12.1, plus molecule-level incidence.
+
+    (a) every canonical valid pair including ``NO_BOND`` -- the training
+    denominator; (b) bonded pairs only, renormalized.  ``bonded_pairs_per_molecule``
+    is about 18.6 on QM9; aromatic / triple incidence about 16.2 % / 24.7 %.
+    """
+    counts = bond_class_counts(bonds, atom_mask)
+    freqs = frequencies(counts)
+    bonded = bonded_frequencies(counts)
+    upper = upper_valid_pairs(atom_mask)
+    molecules = atom_mask.shape[0]
+    on_pairs = torch.where(upper, bonds.long(), torch.zeros_like(bonds, dtype=torch.long))
+    result: dict[str, Any] = {
+        "pairs": int(counts.sum()),
+        "counts": dict(zip(BOND_SYMBOLS, counts.tolist())),
+        "frequencies_all_pairs": dict(zip(BOND_SYMBOLS, freqs.tolist())),
+        "frequencies_bonded_only": None if bonded is None else dict(zip(BOND_SYMBOLS[1:], bonded.tolist())),
+        "bonded_pairs_per_molecule": int(counts[1:].sum()) / molecules,
+        "molecules_with_aromatic_bond": float((on_pairs == 4).flatten(1).any(dim=1).double().mean()),
+        "molecules_with_triple_bond": float((on_pairs == 3).flatten(1).any(dim=1).double().mean()),
+        "molecules_with_no_bond_at_all": float((on_pairs == 0).flatten(1).all(dim=1).double().mean()),
+    }
+    if reference_frequencies is not None:
+        result["tv_to_reference_all_pairs"] = total_variation(freqs, reference_frequencies)
+    return result
+
+
 __all__ = [
     "ATOM_SYMBOLS",
+    "BOND_SYMBOLS",
+    "CHARGE_SYMBOLS",
+    "CHARGE_VALUES",
+    "bond_class_counts",
+    "bond_summary",
+    "bonded_frequencies",
+    "charge_element_breakdown",
+    "charge_summary",
     "class_counts",
     "composition_string",
     "diversity_summary",
+    "entropy",
     "frequencies",
     "margin_summary",
     "molecule_compositions",
     "molecule_sequences",
+    "recall_precision",
     "total_variation",
     "type_conditioned_neighbours",
+    "upper_valid_pairs",
 ]

@@ -250,6 +250,14 @@ seed reproducibility, the collapse contrast, and the near-constant-denoiser case
 4. **`outputs/` is gitignored** (`.gitignore:44`), so the JSON this file cites is not
    tracked. Decide whether to force-add the Phase 3 record or keep results somewhere
    tracked, otherwise these numbers are not recoverable from a fresh clone.
-5. **Charges and bonds are unexercised.** The start is mask- and symmetry-correct for
-   bonds by construction and by test, but no bond or charge law has been recovered.
-   Phase 5 should repeat the recovery measurement for those fields.
+5. ~~**Charges and bonds are unexercised.**~~ **Closed 2026-11-26** by
+   [`PHASE5_PLAN.md`](PHASE5_PLAN.md) §12.5, with the exact posterior, through both
+   the Phase 3 and the Phase 5 samplers. On balanced laws the `gumbel` start
+   approaches the law: charge-shaped `K=3` TV 0.056, bond-shaped `[B,N,N,5]` on the
+   upper triangle TV 0.084–0.090, every class reached, bonds bitwise symmetric
+   throughout. `uniform` collapses to the argmax, as for atoms. **New finding:** on
+   QM9-shaped laws, classes at about 1 % or below are not generated at all, even by the exact
+   posterior. That covers ±1 charges and double, triple and aromatic bonds, and N and O
+   fall to 0.014 / 0.035 against 0.057 / 0.077. The marginal field is a replicator
+   equation that amplifies the majority class when the posterior carries no context.
+   Pinned by `tests/test_gumbel_flow.py::ChargeAndBondRecoveryTests`.

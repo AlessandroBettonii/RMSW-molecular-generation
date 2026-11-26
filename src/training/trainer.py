@@ -35,6 +35,7 @@ try:
     from .objectives import (
         CoordinateObjective,
         JointCoordinateAtomObjective,
+        JointMolecularObjective,
         TrainingObjective,
         coordinate_only_model_state,
     )
@@ -45,6 +46,7 @@ except ImportError:  # Support the project's historical top-level import layout.
     from training.objectives import (
         CoordinateObjective,
         JointCoordinateAtomObjective,
+        JointMolecularObjective,
         TrainingObjective,
         coordinate_only_model_state,
     )
@@ -71,6 +73,9 @@ class TrainingConfig:
     Path randomness uses named streams with independent seeds: ``coordinate``
     (training time, then coordinate noise) and ``gumbel`` (categorical path
     noise).  Validation reseeds its own pair of streams every epoch.
+    Phase 5 adds ``charge_gumbel`` and ``bond_gumbel`` with their own
+    training and validation seeds; ``gumbel`` keeps its name and offset, so
+    atom draws stay bitwise identical to Phase 4 at the same root seed.
     """
 
     epochs: int | None = 100
@@ -93,6 +98,10 @@ class TrainingConfig:
     validation_seed: int | None = None
     gumbel_seed: int | None = None
     validation_gumbel_seed: int | None = None
+    charge_gumbel_seed: int | None = None
+    bond_gumbel_seed: int | None = None
+    validation_charge_gumbel_seed: int | None = None
+    validation_bond_gumbel_seed: int | None = None
 
     def __post_init__(self) -> None:
         if (self.epochs is None) == (self.max_optimizer_steps is None):
@@ -145,6 +154,10 @@ class TrainingConfig:
             self.validation_seed,
             self.gumbel_seed,
             self.validation_gumbel_seed,
+            self.charge_gumbel_seed,
+            self.bond_gumbel_seed,
+            self.validation_charge_gumbel_seed,
+            self.validation_bond_gumbel_seed,
         )
         if any(seed is not None and (not isinstance(seed, int) or isinstance(seed, bool) or seed < 0) for seed in seeds):
             raise ValueError("seeds must be non-negative integers")
@@ -182,11 +195,43 @@ class TrainingConfig:
             return self.validation_gumbel_seed
         return self.resolved_validation_seed + 503
 
+    @property
+    def resolved_charge_gumbel_seed(self) -> int:
+        """Training Gumbel-noise stream of the formal-charge path (Phase 5)."""
+        return self.charge_gumbel_seed if self.charge_gumbel_seed is not None else self.seed + 601
+
+    @property
+    def resolved_bond_gumbel_seed(self) -> int:
+        """Training Gumbel-noise stream of the bond path (Phase 5)."""
+        return self.bond_gumbel_seed if self.bond_gumbel_seed is not None else self.seed + 701
+
+    @property
+    def resolved_validation_charge_gumbel_seed(self) -> int:
+        if self.validation_charge_gumbel_seed is not None:
+            return self.validation_charge_gumbel_seed
+        return self.resolved_validation_seed + 607
+
+    @property
+    def resolved_validation_bond_gumbel_seed(self) -> int:
+        if self.validation_bond_gumbel_seed is not None:
+            return self.validation_bond_gumbel_seed
+        return self.resolved_validation_seed + 709
+
     def training_stream_seeds(self) -> dict[str, int]:
-        return {"coordinate": self.resolved_coordinate_seed, "gumbel": self.resolved_gumbel_seed}
+        return {
+            "coordinate": self.resolved_coordinate_seed,
+            "gumbel": self.resolved_gumbel_seed,
+            "charge_gumbel": self.resolved_charge_gumbel_seed,
+            "bond_gumbel": self.resolved_bond_gumbel_seed,
+        }
 
     def validation_stream_seeds(self) -> dict[str, int]:
-        return {"coordinate": self.resolved_validation_seed, "gumbel": self.resolved_validation_gumbel_seed}
+        return {
+            "coordinate": self.resolved_validation_seed,
+            "gumbel": self.resolved_validation_gumbel_seed,
+            "charge_gumbel": self.resolved_validation_charge_gumbel_seed,
+            "bond_gumbel": self.resolved_validation_bond_gumbel_seed,
+        }
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain, checkpoint-friendly configuration mapping."""
@@ -197,6 +242,10 @@ class TrainingConfig:
         result["validation_seed"] = self.resolved_validation_seed
         result["gumbel_seed"] = self.resolved_gumbel_seed
         result["validation_gumbel_seed"] = self.resolved_validation_gumbel_seed
+        result["charge_gumbel_seed"] = self.resolved_charge_gumbel_seed
+        result["bond_gumbel_seed"] = self.resolved_bond_gumbel_seed
+        result["validation_charge_gumbel_seed"] = self.resolved_validation_charge_gumbel_seed
+        result["validation_bond_gumbel_seed"] = self.resolved_validation_bond_gumbel_seed
         return result
 
 
@@ -394,6 +443,7 @@ def train_epoch(
     term_totals = {name: 0.0 for name in (*objective.terms, "total")}
     molecule_total = 0
     valid_atom_total = 0
+    valid_pair_total = 0
     optimizer_steps = 0
 
     # If gradient accumulation enabled, it process each micro-batch separately, but accumulate gradients from all the groups
@@ -439,6 +489,7 @@ def train_epoch(
             group_loss_total += values["total"] * batch_size
             molecule_total += batch_size
             valid_atom_total += report.valid_atoms
+            valid_pair_total += report.valid_pairs
 
         # Gradient clipping limits the magnitude of the accumulated gradients
         if gradient_clip_norm is not None:
@@ -474,6 +525,8 @@ def train_epoch(
         valid_atoms=valid_atom_total,
         optimizer_steps=optimizer_steps,
     )
+    if "bond" in objective.terms:
+        result["valid_pairs"] = valid_pair_total
     return result
 
 
@@ -507,6 +560,7 @@ def validate_epoch(
     term_totals = {name: 0.0 for name in (*objective.terms, "total")}
     molecule_total = 0
     valid_atom_total = 0
+    valid_pair_total = 0
     try:
         # Iterate over the validation DataLoader (no _batch_groups here because validation doesn't need gradient accumulation)
         for batch in loader:
@@ -519,6 +573,7 @@ def validate_epoch(
                 term_totals[name] += values[name] * prepared.size
             molecule_total += prepared.size
             valid_atom_total += report.valid_atoms
+            valid_pair_total += report.valid_pairs
 
     # restore model past mode (e.g. training after eval)
     finally:
@@ -529,6 +584,8 @@ def validate_epoch(
 
     result: dict[str, float | int] = {name: total / molecule_total for name, total in term_totals.items()}
     result.update(molecules=molecule_total, valid_atoms=valid_atom_total)
+    if "bond" in objective.terms:
+        result["valid_pairs"] = valid_pair_total
     return result
 
 
@@ -838,6 +895,8 @@ def fit(
                 line += f" | train {_format_terms(epoch_train, objective.terms)}"
                 if validation_metrics is not None:
                     line += f" | validation {_format_terms(validation_metrics, objective.terms)}"
+            if "valid_pairs" in epoch_train:
+                line += f" | valid_pairs={int(epoch_train['valid_pairs'])}"
             print(line, flush=True) # The log is flushed immediately.
 
         # checks whether the validation loss is lower than the best loss seen so far.
@@ -923,12 +982,35 @@ def fit_joint_flow(
     return fit(model, train_loader, validation_loader, config, objective, **kwargs)
 
 
+def fit_molecular_flow(
+    model: nn.Module,
+    train_loader: Iterable[Mapping[str, Any]],
+    validation_loader: Iterable[Mapping[str, Any]] | None,
+    config: TrainingConfig,
+    *,
+    gumbel_config: GumbelPathConfig | None = None,
+    loss_weights: LossWeights | None = None,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Phase 5: coordinates, atom types, formal charges and bonds (see :func:`fit`).
+
+    One ``gumbel_config`` serves all three categorical fields.  A Phase 5
+    checkpoint cannot resume a Phase 4 run or vice versa: the objective name,
+    ``loss_terms`` and RNG streams differ, so start a fresh directory.
+    """
+    objective = JointMolecularObjective(
+        CoordinatePathConfig(sigma_coord=config.sigma_coord), gumbel_config, loss_weights
+    )
+    return fit(model, train_loader, validation_loader, config, objective, **kwargs)
+
+
 __all__ = [
     "TrainingConfig",
     "coordinate_only_model_state",
     "fit",
     "fit_coordinate_flow",
     "fit_joint_flow",
+    "fit_molecular_flow",
     "load_checkpoint",
     "read_checkpoint",
     "save_checkpoint",

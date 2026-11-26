@@ -1,36 +1,57 @@
 """Euler samplers, kept separate from the EGNN model.
 
 * :func:`sample_coordinates` -- Phase 2, untyped coordinate clouds.
-* :func:`sample_molecules` -- Phase 4, coordinates and atom types integrated
-  on one time grid with one EGNN call per step.  Coordinates take an Euler
-  step along the predicted velocity; atom types take the Gumbel-Softmax
-  Algorithm 2 step with ``x_theta = softmax(atom_logits)`` from the same
-  call.  Atom types are decoded by argmax at ``t = 1``.
+* :func:`sample_molecules` -- Phase 4/5, coordinates and the enabled
+  categorical fields integrated on one time grid with one EGNN call per step.
+  Coordinates take an Euler step along the predicted velocity; each
+  categorical field takes the Gumbel-Softmax Algorithm 2 step with
+  ``x_theta = softmax(logits)`` from the same call, and is decoded by argmax
+  at ``t = 1``.  ``JointSamplerConfig.categorical_fields`` selects the fields:
+  ``("atom",)`` is Phase 4 exactly; Phase 5 uses ``("atom", "charge", "bond")``.
 
-Randomness comes from two named streams: the *coordinate* generator draws
-the centered Gaussian prior, and the *categorical* generator draws the
-``init="gumbel"`` start (``init="uniform"`` draws nothing).  With the same
-coordinate seed, both starts therefore integrate from identical coordinate
-noise, which makes the two ``init`` values a paired comparison.
+Randomness comes from named streams: the *coordinate* generator draws the
+centered Gaussian prior, and one generator per categorical field draws its
+``init="gumbel"`` start (``init="uniform"`` draws nothing) -- the
+*categorical* generator for atoms, as in Phase 4, plus *charge* and *bond*
+generators.  With the same coordinate seed, both starts integrate from
+identical coordinate noise, which makes the two ``init`` values a paired
+comparison; with the same atom seed, Phase 5 starts its atoms from Phase 4's.
+
+Bonds are one variable per unordered pair.  The start is drawn on the upper
+triangle only, the velocity is computed there, and after every step the
+upper triangle is copied to the lower one, so the two directed slots are
+bitwise equal at all times and the reverse slot is never updated on its own.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 from torch import nn
 
 try:
-    from .categorical.base import argmax_decode, endpoint_margin, simplex_violation
+    from .categorical.base import (
+        argmax_decode,
+        endpoint_margin,
+        mirror_upper_triangle,
+        simplex_violation,
+        upper_pair_mask,
+    )
     from .categorical.gumbel_flow import GumbelPathConfig, GumbelSoftmaxPath
     from .coordinate_flow import CoordinateFlow, CoordinatePathConfig, center_coordinates
     from .joint_path import joint_model_state
     from ..models.molecular_generator import ModelState
 except ImportError:  # Support the project's historical top-level import layout.
-    from flows.categorical.base import argmax_decode, endpoint_margin, simplex_violation
+    from flows.categorical.base import (
+        argmax_decode,
+        endpoint_margin,
+        mirror_upper_triangle,
+        simplex_violation,
+        upper_pair_mask,
+    )
     from flows.categorical.gumbel_flow import GumbelPathConfig, GumbelSoftmaxPath
     from flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig, center_coordinates
     from flows.joint_path import joint_model_state
@@ -204,8 +225,28 @@ def sample_coordinates(
 
 
 # --------------------------------------------
-# Joint coordinate + atom-type sampler (Phase 4)
+# Joint coordinate + categorical sampler (Phase 4 and Phase 5)
 # --------------------------------------------
+
+CATEGORICAL_FIELDS = ("atom", "charge", "bond")
+_LOGIT_NAMES = {"atom": "atom_logits", "charge": "charge_logits", "bond": "bond_logits"}
+
+
+def check_trained_fields(categorical_fields: Sequence[str], trained_terms: Sequence[str]) -> None:
+    """Refuse to sample a categorical field set the checkpoint was not trained on.
+
+    ``trained_terms`` is the checkpoint's ``loss_terms``.  Integrating a head
+    that was never trained produces confident garbage, and sampling a Phase 5
+    model without its charge and bond states shows it inputs it never saw, so
+    the two sets must match exactly.
+    """
+    trained = tuple(name for name in CATEGORICAL_FIELDS if name in set(trained_terms))
+    requested = tuple(name for name in CATEGORICAL_FIELDS if name in set(categorical_fields))
+    if trained != requested:
+        raise ValueError(
+            f"checkpoint trained categorical fields {list(trained)} (loss_terms={list(trained_terms)}), "
+            f"but the sampler was asked for {list(requested)}; sample exactly the trained fields"
+        )
 
 @dataclass(frozen=True)
 class JointSamplerConfig:
@@ -222,6 +263,7 @@ class JointSamplerConfig:
     sigma_coord: float = 1.0
     max_atoms: int = 29
     gumbel: GumbelPathConfig = field(default_factory=GumbelPathConfig)
+    categorical_fields: tuple[str, ...] = ("atom",)
 
     def __post_init__(self) -> None:
         if not isinstance(self.steps, int) or isinstance(self.steps, bool) or self.steps < 1:
@@ -232,6 +274,14 @@ class JointSamplerConfig:
             raise ValueError("max_atoms must be a positive integer")
         if not isinstance(self.gumbel, GumbelPathConfig):
             raise ValueError("gumbel must be a GumbelPathConfig")
+        fields = tuple(self.categorical_fields)
+        unknown = sorted(set(fields) - set(CATEGORICAL_FIELDS))
+        if unknown or len(set(fields)) != len(fields) or "atom" not in fields:
+            raise ValueError(f"categorical_fields must be distinct names from {CATEGORICAL_FIELDS} "
+                             f"and include 'atom', got {fields}")
+        # Canonical order, so equal configs compare and serialize equally.
+        object.__setattr__(self, "categorical_fields",
+                           tuple(name for name in CATEGORICAL_FIELDS if name in fields))
         if self.gumbel.steps != self.steps:
             raise ValueError(
                 f"gumbel.steps={self.gumbel.steps} must equal steps={self.steps}: coordinates and "
@@ -247,12 +297,18 @@ class JointSamplerConfig:
         init: str | None = None,
         sigma_coord: float = 1.0,
         max_atoms: int = 29,
+        categorical_fields: Sequence[str] = ("atom",),
     ) -> "JointSamplerConfig":
-        """Config from a (checkpoint) path config with an optional step/``init`` override."""
+        """Config from a (checkpoint) path config with an optional step/``init`` override.
+
+        ``init`` applies to every categorical field at once: there is one
+        ``GumbelPathConfig`` for all of them.
+        """
         gumbel = gumbel or GumbelPathConfig()
         steps = gumbel.steps if steps is None else steps
         gumbel = replace(gumbel, steps=steps, init=gumbel.init if init is None else init)
-        return cls(steps=steps, sigma_coord=sigma_coord, max_atoms=max_atoms, gumbel=gumbel)
+        return cls(steps=steps, sigma_coord=sigma_coord, max_atoms=max_atoms, gumbel=gumbel,
+                   categorical_fields=tuple(categorical_fields))
 
     @property
     def init(self) -> str:
@@ -264,16 +320,20 @@ class JointSamplerConfig:
             "sigma_coord": self.sigma_coord,
             "max_atoms": self.max_atoms,
             "gumbel": self.gumbel.to_dict(),
+            "categorical_fields": list(self.categorical_fields),
             "grid": "t_n = n / steps, n = 0..steps-1, explicit Euler",
         }
 
 
 @dataclass(frozen=True)
 class GeneratedBatch:
-    """Sampler output: centered normalized coordinates and decoded atom types.
+    """Sampler output: centered normalized coordinates and decoded categorical fields.
 
-    ``charges`` and ``bonds`` stay ``None`` until Phase 5 adds those fields.
-    Diagnostics cover every Euler step and every real atom.
+    ``charges`` / ``bonds`` and their states and margins are ``None`` unless
+    the config enables them.  The flat ``projection_activations`` ...
+    ``max_sum_error`` scalars are the *atom* field's, as in Phase 4;
+    ``per_field`` holds the same diagnostics for every enabled field.
+    Diagnostics cover every Euler step and every variable of the field.
     """
 
     coords: torch.Tensor           # [B,N,3] centered, normalized units, zero padding
@@ -289,8 +349,14 @@ class GeneratedBatch:
     max_tangency_error: float      # max |sum_i u_i| over steps and atoms
     min_entry: float               # most negative atom-state entry after any step
     max_sum_error: float           # max |sum_i x_i - 1| after any step
-    charges: torch.Tensor | None = None
-    bonds: torch.Tensor | None = None
+    charges: torch.Tensor | None = None          # [B,N] argmax charge classes, 0 on padding
+    bonds: torch.Tensor | None = None            # [B,N,N] symmetric bond classes, 0 on diagonal/padding
+    charge_state: torch.Tensor | None = None     # [B,N,3] simplex state at t = 1
+    bond_state: torch.Tensor | None = None       # [B,N,N,5] simplex state at t = 1, bitwise symmetric
+    charge_margin: torch.Tensor | None = None    # [B,N]
+    bond_margin: torch.Tensor | None = None      # [B,N,N], meaningful on the upper triangle
+    per_field: dict[str, dict[str, Any]] = field(default_factory=dict)
+    max_bond_asymmetry: float | None = None      # max |x - x^T| of the bond state over steps; must be 0.0
 
     def diagnostics(self) -> dict[str, Any]:
         return {
@@ -301,6 +367,8 @@ class GeneratedBatch:
             "max_tangency_error": self.max_tangency_error,
             "min_entry": self.min_entry,
             "max_sum_error": self.max_sum_error,
+            "per_field": self.per_field,
+            "max_bond_asymmetry": self.max_bond_asymmetry,
         }
 
 
@@ -313,24 +381,37 @@ def sample_molecules(
     device: torch.device | str | None = None,
     coordinate_generator: torch.Generator | None = None,
     categorical_generator: torch.Generator | None = None,
+    charge_generator: torch.Generator | None = None,
+    bond_generator: torch.Generator | None = None,
+    trained_terms: Sequence[str] | None = None,
 ) -> GeneratedBatch:
-    """Integrate coordinates and atom types jointly from their priors to ``t = 1``.
+    """Integrate coordinates and the enabled categorical fields jointly to ``t = 1``.
 
     Coordinates start from the centered Gaussian prior (``coordinate_generator``)
-    and atom types from ``config.init`` (``categorical_generator``, used only by
-    ``"gumbel"``).  Each step makes one model call on the current joint state
-    and updates both fields from it::
+    and each categorical field from ``config.init``: atoms draw from
+    ``categorical_generator``, charges from ``charge_generator`` and bonds
+    from ``bond_generator`` (only ``"gumbel"`` draws).  Each step makes one
+    model call on the current joint state and updates every field from it::
 
         coords <- center(coords + dt * coord_velocity)
-        atoms  <- SIMPLEXPROJ(atoms + dt * u_theta(atoms; softmax(atom_logits)))
+        field  <- SIMPLEXPROJ(field + dt * u_theta(field; softmax(field_logits)))
+        bonds  <- mirror(upper triangle of bonds)
 
-    No clean labels enter the model; charges are absent and bonds are zero
-    placeholders, as in the Phase 4 training state.  Tangency (Proposition 2),
-    simplex membership and zero padding are checked at every step.
+    No clean labels enter the model.  With ``categorical_fields=("atom",)``
+    charges are absent and bonds are zero placeholders, exactly the Phase 4
+    training state.  Tangency (Proposition 2), simplex membership, zero
+    padding and -- for bonds -- bitwise symmetry with a zero diagonal are
+    checked after every step.
+
+    ``trained_terms`` is the checkpoint's ``loss_terms``; when given, the
+    sampler refuses a field set that differs from the trained one.
     """
     if config is None:
         model_config = getattr(model, "config", None)
         config = JointSamplerConfig(max_atoms=int(getattr(model_config, "max_atoms", 29)))
+    fields = config.categorical_fields
+    if trained_terms is not None:
+        check_trained_fields(fields, trained_terms)
     device = torch.device(device) if device is not None else next(model.parameters()).device
     counts, atom_mask, pair_mask = _masks_from_counts(model, atom_counts, config.max_atoms, device)
     model_config = getattr(model, "config", None)
@@ -339,61 +420,116 @@ def sample_molecules(
     if feature_dim != num_classes:
         raise ValueError("atom_feature_dim must equal atom_classes: the model input is the atom simplex state")
     bond_dim = int(getattr(model_config, "bond_feature_dim", 5))
+    classes = {"atom": num_classes}
+    if "charge" in fields:
+        classes["charge"] = int(getattr(model_config, "charge_classes", 3))
+        if int(getattr(model_config, "charge_feature_dim", classes["charge"])) != classes["charge"]:
+            raise ValueError("charge_feature_dim must equal charge_classes: the model input is the charge state")
+    if "bond" in fields:
+        classes["bond"] = int(getattr(model_config, "bond_classes", 5))
+        if bond_dim != classes["bond"]:
+            raise ValueError("bond_feature_dim must equal bond_classes: the model input is the bond state")
+
+    upper = upper_pair_mask(pair_mask)
+    masks = {"atom": atom_mask, "charge": atom_mask, "bond": upper}
+    generators = {"atom": categorical_generator, "charge": charge_generator, "bond": bond_generator}
     if coordinate_generator is None:
         coordinate_generator = _fresh_generator(device)
-    if config.init == "gumbel" and categorical_generator is None:
-        categorical_generator = _fresh_generator(device)
+    if config.init == "gumbel":
+        for name in fields:
+            if generators[name] is None:
+                generators[name] = _fresh_generator(device)
 
     flow = CoordinateFlow(CoordinatePathConfig(sigma_coord=config.sigma_coord))
     path = GumbelSoftmaxPath(config.gumbel)
     coords = flow.sample_noise(atom_mask, dtype=torch.float32, generator=coordinate_generator)
-    atoms = path.initial_state(atom_mask, num_classes, torch.float32, generator=categorical_generator)
+    states: dict[str, torch.Tensor] = {}
+    for name in fields:
+        # Bonds: one start per canonical pair, then copied, so (i,j) and (j,i) are one variable.
+        start = path.initial_state(masks[name], classes[name], torch.float32, generator=generators[name])
+        states[name] = mirror_upper_triangle(start, upper) if name == "bond" else start
 
-    activations = 0
-    max_shift = 0.0
-    max_tangency = 0.0
-    min_entry = 0.0
-    max_sum_error = 0.0
+    stats = {name: {"projection_activations": 0, "max_projection_shift": 0.0, "max_tangency_error": 0.0,
+                    "min_entry": 0.0, "max_sum_error": 0.0} for name in fields}
+    max_bond_asymmetry = 0.0 if "bond" in fields else None
     padding = ~atom_mask
+    invalid_pairs = ~pair_mask
     was_training = model.training
     model.eval()
     dt = 1.0 / config.steps
     try:
         for index in range(config.steps):
             time = torch.full((counts.shape[0],), index * dt, device=device, dtype=coords.dtype)
-            state = joint_model_state(coords, atoms, atom_mask, counts, pair_mask, bond_feature_dim=bond_dim)
+            state = joint_model_state(
+                coords, states["atom"], atom_mask, counts, pair_mask, bond_feature_dim=bond_dim,
+                charge_features_t=states.get("charge"), bond_features_t=states.get("bond"),
+            )
             prediction = model(state, time)
 
             velocity = getattr(prediction, "coord_velocity", None)
             if velocity is None or velocity.shape != coords.shape:
                 raise TypeError("model output must expose coord_velocity with shape [B,N,3]")
-            logits = getattr(prediction, "atom_logits", None)
-            if logits is None or logits.shape != atoms.shape:
-                raise TypeError(f"model output must expose atom_logits with shape {tuple(atoms.shape)}")
             if not bool(torch.isfinite(velocity[atom_mask]).all()):
                 raise FloatingPointError(f"non-finite coordinate velocity at Euler step {index}")
-            if not bool(torch.isfinite(logits[atom_mask]).all()):
-                raise FloatingPointError(f"non-finite atom logits at Euler step {index}")
 
-            # Both fields advance from the same state at t_n (simultaneous Euler).
-            probabilities = torch.softmax(logits.to(atoms.dtype), dim=-1)
-            step = path.euler_step(atoms, probabilities, time, dt, atom_mask)
+            # Every field advances from the same state at t_n (simultaneous Euler).
+            updated: dict[str, torch.Tensor] = {}
+            for name in fields:
+                current, mask = states[name], masks[name]
+                logits = getattr(prediction, _LOGIT_NAMES[name], None)
+                if logits is None or logits.shape != current.shape:
+                    raise TypeError(f"model output must expose {_LOGIT_NAMES[name]} with shape {tuple(current.shape)}")
+                if not bool(torch.isfinite(logits[mask]).all()):
+                    raise FloatingPointError(f"non-finite {name} logits at Euler step {index}")
+                probabilities = torch.softmax(logits.to(current.dtype), dim=-1)
+                step = path.euler_step(current, probabilities, time, dt, mask)
+                new_state = step.state
+                if name == "bond":
+                    # The step only touched the upper triangle; copy it, never update (j,i) on its own.
+                    new_state = mirror_upper_triangle(new_state, upper)
+                    asymmetry = float((new_state - new_state.transpose(1, 2)).abs().max()) if new_state.numel() else 0.0
+                    if asymmetry != 0.0:
+                        raise AssertionError(f"bond state lost bitwise symmetry at Euler step {index}")
+                    if bool(new_state[invalid_pairs].any()):
+                        raise AssertionError(f"bond diagonal or invalid pairs became non-zero at Euler step {index}")
+                    max_bond_asymmetry = max(max_bond_asymmetry or 0.0, asymmetry)
+                elif bool(new_state[padding].any()):
+                    raise AssertionError(f"padding of the {name} field became non-zero at Euler step {index}")
+                record = stats[name]
+                record["projection_activations"] += step.projection_activations
+                record["max_projection_shift"] = max(record["max_projection_shift"], step.max_projection_shift)
+                if bool(mask.any()):
+                    tangency = float(step.velocity.sum(dim=-1).abs()[mask].max())
+                    record["max_tangency_error"] = max(record["max_tangency_error"], tangency)
+                negative, sum_error = simplex_violation(new_state, mask)
+                record["min_entry"] = min(record["min_entry"], negative)
+                record["max_sum_error"] = max(record["max_sum_error"], sum_error)
+                updated[name] = new_state
+
             coords = center_coordinates(coords + dt * velocity, atom_mask)
-            atoms = step.state
-
+            states = updated
             if not bool(torch.isfinite(coords).all()):
                 raise FloatingPointError(f"non-finite coordinates at Euler step {index}")
-            if bool(atoms[padding].any()) or bool(coords[padding].any()):
+            if bool(coords[padding].any()):
                 raise AssertionError(f"padding became non-zero at Euler step {index}")
-            activations += step.projection_activations
-            max_shift = max(max_shift, step.max_projection_shift)
-            max_tangency = max(max_tangency, float(step.velocity.sum(dim=-1).abs()[atom_mask].max()))
-            negative, sum_error = simplex_violation(atoms, atom_mask)
-            min_entry = min(min_entry, negative)
-            max_sum_error = max(max_sum_error, sum_error)
     finally:
         model.train(was_training)
 
+    atoms = states["atom"]
+    charges = charge_state = charge_margin = None
+    if "charge" in fields:
+        charge_state = states["charge"]
+        charges = argmax_decode(charge_state, atom_mask)
+        charge_margin = endpoint_margin(charge_state, atom_mask)
+    bonds = bond_state = bond_margin = None
+    if "bond" in fields:
+        bond_state = states["bond"]
+        # Decode the canonical pair once and mirror the integer class, so a decoded
+        # bond can never disagree between (i,j) and (j,i); 0 = NO_BOND elsewhere.
+        upper_classes = argmax_decode(bond_state, upper)
+        bonds = upper_classes + upper_classes.transpose(1, 2)
+        bond_margin = endpoint_margin(bond_state, upper)
+    atom_stats = stats["atom"]
     return GeneratedBatch(
         coords=coords,
         atom_types=argmax_decode(atoms, atom_mask),
@@ -403,19 +539,29 @@ def sample_molecules(
         atom_margin=endpoint_margin(atoms, atom_mask),
         init=config.init,
         steps=config.steps,
-        projection_activations=activations,
-        max_projection_shift=max_shift,
-        max_tangency_error=max_tangency,
-        min_entry=min_entry,
-        max_sum_error=max_sum_error,
+        projection_activations=atom_stats["projection_activations"],
+        max_projection_shift=atom_stats["max_projection_shift"],
+        max_tangency_error=atom_stats["max_tangency_error"],
+        min_entry=atom_stats["min_entry"],
+        max_sum_error=atom_stats["max_sum_error"],
+        charges=charges,
+        bonds=bonds,
+        charge_state=charge_state,
+        bond_state=bond_state,
+        charge_margin=charge_margin,
+        bond_margin=bond_margin,
+        per_field=stats,
+        max_bond_asymmetry=max_bond_asymmetry,
     )
 
 
 __all__ = [
+    "CATEGORICAL_FIELDS",
     "CoordinateSamples",
     "EulerSamplerConfig",
     "GeneratedBatch",
     "JointSamplerConfig",
+    "check_trained_fields",
     "sample_coordinates",
     "sample_molecules",
 ]

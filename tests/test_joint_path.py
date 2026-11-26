@@ -1,4 +1,4 @@
-"""Phase 4 joint path, objective, and loss composition.
+"""Phase 4 and Phase 5 joint path, objective, and loss composition.
 
 Checks that a clean batch becomes the declared noisy state (shapes, dtypes,
 padding, simplex), that the coordinate and Gumbel RNG streams are separate
@@ -17,7 +17,8 @@ from torch.nn import functional as F
 
 from flows.categorical.gumbel_flow import GumbelPathConfig
 from flows.coordinate_flow import center_coordinates, interpolate_coordinates, sample_gaussian_noise
-from flows.joint_path import JointCoordinateAtomPath, default_pair_mask, joint_model_state
+from flows.categorical.base import upper_pair_mask
+from flows.joint_path import JointCoordinateAtomPath, JointMolecularPath, default_pair_mask, joint_model_state
 from models.molecular_generator import EGNNConfig, MolecularGenerator
 from training.losses import (
     LossWeights,
@@ -27,7 +28,7 @@ from training.losses import (
     per_molecule_cross_entropy,
     per_molecule_mse,
 )
-from training.objectives import CoordinateObjective, JointCoordinateAtomObjective
+from training.objectives import CoordinateObjective, JointCoordinateAtomObjective, JointMolecularObjective
 
 
 def make_batch(counts: list[int], width: int | None = None, seed: int = 0) -> dict[str, torch.Tensor]:
@@ -44,6 +45,28 @@ def make_batch(counts: list[int], width: int | None = None, seed: int = 0) -> di
         "atom_counts": counts_t,
         "pair_mask": default_pair_mask(mask),
     }
+
+
+def make_full_batch(counts: list[int], width: int | None = None, seed: int = 0) -> dict[str, torch.Tensor]:
+    """``make_batch`` plus random charge classes and a random symmetric bond-class matrix.
+
+    Bonds are drawn on the canonical upper triangle and mirrored; the
+    diagonal and padded pairs are ``NO_BOND`` (0), as the batcher produces.
+    """
+    batch = make_batch(counts, width, seed)
+    g = torch.Generator().manual_seed(seed + 1000)
+    mask = batch["atom_mask"]
+    b, n = mask.shape
+    batch["charges"] = torch.randint(0, 3, (b, n), generator=g) * mask
+    upper = default_pair_mask(mask) & torch.ones(n, n, dtype=torch.bool).triu(1)
+    raw = torch.randint(0, 5, (b, n, n), generator=g) * upper
+    batch["bonds"] = raw + raw.transpose(1, 2)
+    return batch
+
+
+def full_generators(coordinate: int = 0, gumbel: int = 1, charge: int = 2, bond: int = 3) -> dict:
+    return {"coordinate": _gen(coordinate), "gumbel": _gen(gumbel),
+            "charge_gumbel": _gen(charge), "bond_gumbel": _gen(bond)}
 
 
 def small_model(**overrides) -> MolecularGenerator:
@@ -234,6 +257,164 @@ class JointObjectiveTests(unittest.TestCase):
         coordinate_meta = CoordinateObjective().metadata()
         self.assertEqual(coordinate_meta["objective"], "coordinate_velocity_mse")
         self.assertNotIn("gumbel_path_config", coordinate_meta)
+
+
+class _FullZeroModel(_ZeroModel):
+    """Zero velocity and zero logits for all four fields."""
+
+    def forward(self, state, time):
+        b, n = state.atom_mask.shape
+        return SimpleNamespace(
+            coord_velocity=torch.zeros_like(state.coords) + 0 * self.weight,
+            atom_logits=torch.zeros_like(state.atom_features) + 0 * self.weight,
+            charge_logits=torch.zeros(b, n, 3) + 0 * self.weight,
+            bond_logits=torch.zeros(b, n, n, 5) + 0 * self.weight,
+        )
+
+
+class JointMolecularPathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.batch = make_full_batch([3, 6, 4], width=7)
+        self.path = JointMolecularPath()
+
+    def _sample(self, batch=None, seeds=(1, 2, 3, 4), **kwargs):
+        b = self.batch if batch is None else batch
+        return self.path.sample(
+            b["coords"], b["atom_types"], b["charges"], b["bonds"], b["atom_mask"], b["atom_counts"],
+            b["pair_mask"], coordinate_generator=_gen(seeds[0]), gumbel_generator=_gen(seeds[1]),
+            charge_generator=_gen(seeds[2]), bond_generator=_gen(seeds[3]), **kwargs,
+        )
+
+    def test_fields_shapes_dtypes_and_labels(self) -> None:
+        noisy = self._sample()
+        state, (b, n) = noisy.state, self.batch["atom_mask"].shape
+        self.assertEqual(state.charge_features.shape, (b, n, 3))
+        self.assertEqual(state.bond_features.shape, (b, n, n, 5))
+        for tensor in (state.charge_features, state.bond_features):
+            self.assertEqual(tensor.dtype, torch.float32)
+        self.assertTrue(torch.equal(noisy.charge_labels, self.batch["charges"]))
+        self.assertTrue(torch.equal(noisy.bond_labels, self.batch["bonds"]))
+        self.assertTrue(torch.equal(noisy.upper_mask, upper_pair_mask(self.batch["pair_mask"])))
+
+    def test_charges_and_bonds_lie_on_the_simplex_and_padding_is_zero(self) -> None:
+        noisy = self._sample()
+        mask = self.batch["atom_mask"]
+        charges = noisy.state.charge_features
+        self.assertFalse(bool(charges[~mask].any()))
+        self.assertTrue(torch.allclose(charges[mask].sum(-1), torch.ones(int(mask.sum())), atol=1e-6))
+        bonds = noisy.state.bond_features[self.batch["pair_mask"]]
+        self.assertTrue(bool((bonds > 0).all()))
+        self.assertTrue(torch.allclose(bonds.sum(-1), torch.ones(bonds.shape[0]), atol=1e-6))
+
+    def test_coordinate_and_atom_draws_are_bitwise_phase4(self) -> None:
+        # The section-8 pairing claim: adding charge and bond streams leaves Phase 4's draws untouched.
+        phase5 = self._sample()
+        b = self.batch
+        phase4 = JointCoordinateAtomPath().sample(
+            b["coords"], b["atom_types"], b["atom_mask"], b["atom_counts"], b["pair_mask"],
+            coordinate_generator=_gen(1), gumbel_generator=_gen(2))
+        self.assertTrue(torch.equal(phase5.time, phase4.time))
+        self.assertTrue(torch.equal(phase5.state.coords, phase4.state.coords))
+        self.assertTrue(torch.equal(phase5.coord_target, phase4.coord_target))
+        self.assertTrue(torch.equal(phase5.state.atom_features, phase4.state.atom_features))
+
+    def test_the_four_streams_are_mutually_independent(self) -> None:
+        # Time pinned in every draw, so the coordinate stream supplies only the noise.
+        time = torch.tensor([0.3, 0.6, 0.9])
+        base = self._sample(time=time)
+        for index, field in enumerate(("coords", "atom_features", "charge_features", "bond_features")):
+            seeds = [1, 2, 3, 4]
+            seeds[index] = 99
+            other = self._sample(seeds=tuple(seeds), time=time)
+            for name in ("coords", "atom_features", "charge_features", "bond_features"):
+                same = torch.equal(getattr(base.state, name), getattr(other.state, name))
+                self.assertEqual(same, name != field, f"changing the {field} stream moved {name}")
+
+    def test_model_state_helper_defaults_to_phase4_and_validates_new_fields(self) -> None:
+        mask = torch.ones(2, 3, dtype=torch.bool)
+        counts = torch.tensor([3, 3])
+        state = joint_model_state(torch.zeros(2, 3, 3), torch.zeros(2, 3, 5), mask, counts)
+        self.assertIsNone(state.charge_features)
+        self.assertFalse(bool(state.bond_features.any()))
+        with self.assertRaises(ValueError):
+            joint_model_state(torch.zeros(2, 3, 3), torch.zeros(2, 3, 5), mask, counts,
+                              charge_features_t=torch.zeros(2, 4, 3))
+        with self.assertRaises(ValueError):
+            joint_model_state(torch.zeros(2, 3, 3), torch.zeros(2, 3, 5), mask, counts,
+                              bond_features_t=torch.zeros(2, 3, 3, 4))
+        padded = torch.tensor([[True, True, False], [True, True, True]])
+        charges = torch.zeros(2, 3, 3)
+        charges[0, 2, 0] = 1.0  # mass on a padded atom
+        with self.assertRaises(ValueError):
+            joint_model_state(torch.zeros(2, 3, 3), torch.zeros(2, 3, 5), padded, torch.tensor([2, 3]),
+                              charge_features_t=charges)
+
+
+class JointMolecularObjectiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.objective = JointMolecularObjective()
+        self.device = torch.device("cpu")
+
+    def test_terms_streams_and_name(self) -> None:
+        self.assertEqual(JointMolecularObjective.terms, ("coord", "atom", "charge", "bond"))
+        self.assertEqual(JointMolecularObjective.streams, ("coordinate", "gumbel", "charge_gumbel", "bond_gumbel"))
+        self.assertEqual(JointMolecularObjective.name, "joint_coordinate_atom_charge_bond")
+
+    def test_loss_is_the_weighted_sum_of_four_logged_terms(self) -> None:
+        weights = LossWeights(coord=0.5, atom=2.0, charge=3.0, bond=0.25)
+        objective = JointMolecularObjective(weights=weights)
+        batch = make_full_batch([3, 6, 4])
+        report = objective.loss(small_model(), objective.prepare_batch(batch, self.device), full_generators())
+        self.assertEqual(report.enabled_terms, ("coord", "atom", "charge", "bond"))
+        expected = 0.5 * report.coord + 2.0 * report.atom + 3.0 * report.charge + 0.25 * report.bond
+        self.assertTrue(torch.allclose(report.total, expected))
+        self.assertEqual((report.molecules, report.valid_atoms, report.valid_pairs), (3, 13, 3 + 15 + 6))
+        report.total.backward()
+
+    def test_coordinate_and_atom_terms_use_phase4_draws(self) -> None:
+        batch = make_full_batch([3, 6, 4, 5])
+        phase4 = JointCoordinateAtomObjective()
+        a = self.objective.loss(_FullZeroModel(), self.objective.prepare_batch(batch, self.device),
+                                full_generators(7, 8))
+        b = phase4.loss(_ZeroModel(), phase4.prepare_batch(batch, self.device),
+                        {"coordinate": _gen(7), "gumbel": _gen(8)})
+        self.assertTrue(torch.equal(a.coord, b.coord))
+        self.assertTrue(torch.equal(a.atom, b.atom))
+        self.assertAlmostEqual(float(a.charge), float(torch.log(torch.tensor(3.0))), places=5)
+        self.assertAlmostEqual(float(a.bond), float(torch.log(torch.tensor(5.0))), places=5)
+
+    def test_prepare_batch_validates_charges_and_bonds(self) -> None:
+        batch = make_full_batch([3, 4])
+        for missing in ("charges", "bonds"):
+            with self.assertRaises(ValueError):
+                self.objective.prepare_batch({k: v for k, v in batch.items() if k != missing}, self.device)
+        bad = dict(batch, charges=batch["charges"].clone())
+        bad["charges"][0, 0] = 3
+        with self.assertRaises(ValueError):
+            self.objective.prepare_batch(bad, self.device)
+        bad = dict(batch, bonds=batch["bonds"].clone())
+        bad["bonds"][1, 0, 1] = bad["bonds"][1, 1, 0] = 5
+        with self.assertRaises(ValueError):
+            self.objective.prepare_batch(bad, self.device)
+        asymmetric = dict(batch, bonds=batch["bonds"].clone())
+        asymmetric["bonds"][1, 0, 2] = (asymmetric["bonds"][1, 2, 0] + 1) % 5
+        with self.assertRaisesRegex(ValueError, "symmetric"):
+            self.objective.prepare_batch(asymmetric, self.device)
+        # Padding and the diagonal are placeholders and may hold anything.
+        padded = dict(batch, charges=batch["charges"].clone(), bonds=batch["bonds"].clone())
+        padded["charges"][0, 3] = 17
+        padded["bonds"][0, 3, 0] = 9
+        padded["bonds"][1, 2, 2] = 4
+        self.objective.prepare_batch(padded, self.device)
+
+    def test_metadata_records_terms_weights_and_streams(self) -> None:
+        meta = JointMolecularObjective(gumbel_config=GumbelPathConfig(init="uniform"),
+                                       weights=LossWeights(atom=0.2)).metadata()
+        self.assertEqual(meta["objective"], "joint_coordinate_atom_charge_bond")
+        self.assertEqual(meta["loss_terms"], ["coord", "atom", "charge", "bond"])
+        self.assertEqual(meta["loss_weights"], {"coord": 1.0, "atom": 0.2, "charge": 1.0, "bond": 1.0})
+        self.assertEqual(meta["gumbel_path_config"]["init"], "uniform")
+        self.assertEqual(set(meta["rng_streams"]), {"coordinate", "gumbel", "charge_gumbel", "bond_gumbel"})
 
 
 class LossCompositionTests(unittest.TestCase):

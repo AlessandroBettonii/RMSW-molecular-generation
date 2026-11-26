@@ -1,9 +1,25 @@
-"""Train the Phase 4 joint coordinate + atom-type QM9 flow-matching model.
+"""Train the joint QM9 flow-matching model: Phase 4 (``--fields coord-atom``) or Phase 5 (``--fields all``).
 
-One EGNN predicts the coordinate velocity and clean atom-type logits from the
-noisy joint state at a shared time.  Coordinates use the centered Gaussian
-linear path; atom types use the Gumbel-Softmax path (Tang et al., 2025) with
-the paper's Appendix G.2 defaults.  The model never sees clean labels.
+One EGNN predicts the coordinate velocity and clean categorical logits from
+the noisy joint state at a shared time.  Coordinates use the centered
+Gaussian linear path; atom types -- and, with ``--fields all``, formal
+charges and undirected bonds -- use the Gumbel-Softmax path (Tang et al.,
+2025) with the paper's Appendix G.2 defaults, one config for every field.
+The model never sees clean labels.
+
+``--fields coord-atom`` (the default) is exactly the Phase 4 objective, so
+every existing recipe and checkpoint is unaffected.  ``--fields all`` trains
+four terms; a Phase 5 run must start a fresh checkpoint directory, because
+the trainer refuses to resume across objectives.  At startup it prints the
+training class frequencies of all three categorical fields with their
+context-free cross-entropy references, and records them in ``run_metadata``.
+
+Phase 5 example (the capacity recipe proposed for gate G1)::
+
+    python scripts/train_joint_baseline.py --fields all \\
+        --device cuda:0 --checkpoint-dir "$PWD/checkpoints/joint/full_L9H256_3M" \\
+        --batch-size 32 --learning-rate 1e-4 --max-optimizer-steps 93750 \\
+        --num-layers 9 --hidden-dim 256 --log-interval 1
 
 Example (the coordinate release recipe, for a matched comparison)::
 
@@ -37,13 +53,21 @@ for module_path in (SRC, SRC / "data", SRC / "data" / "batching"):
     sys.path.insert(0, str(module_path))
 
 from batching.batcher import collate_molecules  # noqa: E402
-from flows.categorical.gumbel_flow import INITIALIZATIONS, GumbelPathConfig  # noqa: E402
+from evaluation.categorical_metrics import (  # noqa: E402
+    ATOM_SYMBOLS,
+    BOND_SYMBOLS,
+    CHARGE_SYMBOLS,
+    bonded_frequencies,
+    entropy,
+    frequencies,
+)
+from flows.categorical.gumbel_flow import INITIALIZATIONS, GumbelPathConfig, target_win_probability  # noqa: E402
 from models.molecular_generator import EGNNConfig, MolecularGenerator  # noqa: E402
 from qm9_bucket_sampler import BucketBatchSampler  # noqa: E402
 from qm9_data_loader import DEFAULT_QM9_DATA_DIR, load_qm9_split  # noqa: E402
 from qm9_preprocessing import preprocess_molecule  # noqa: E402
 from training.losses import LossWeights  # noqa: E402
-from training.trainer import TrainingConfig, fit_joint_flow, seed_everything  # noqa: E402
+from training.trainer import TrainingConfig, fit_joint_flow, fit_molecular_flow, seed_everything  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -68,8 +92,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--beta", type=float, default=2.0, help="Gumbel noise scale beta (Appendix G.2)")
     parser.add_argument("--sampler-init", choices=sorted(INITIALIZATIONS), default="gumbel",
                         help="default categorical sampler start recorded in the checkpoint (inference only)")
+    parser.add_argument("--fields", choices=("coord-atom", "all"), default="coord-atom",
+                        help="coord-atom: Phase 4 objective (default); all: Phase 5, adding formal charges and bonds")
     parser.add_argument("--coord-weight", type=float, default=1.0)
     parser.add_argument("--atom-weight", type=float, default=1.0)
+    parser.add_argument("--charge-weight", type=float, default=1.0, help="Phase 5 only (--fields all)")
+    parser.add_argument("--bond-weight", type=float, default=1.0, help="Phase 5 only (--fields all)")
     # hardware configuration
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     # Reproducibility and resuming
@@ -92,6 +120,62 @@ def _prepare_split(split: str, data_dir: Path, *, training: bool, seed: int, lim
     rng = np.random.default_rng(seed) if training else None
     prepared = [preprocess_molecule(raw[index], training=training, rng=rng) for index in indices]
     return raw, prepared
+
+
+def categorical_class_statistics(molecules, beta: float) -> dict:
+    """Training class frequencies of atoms, charges and bonds, with context-free references.
+
+    ``pooled_marginal_ce`` is the entropy of the pooled class frequencies: the
+    cross-entropy of a head that ignores its input.  A term sitting at that
+    value has learned nothing; a context-using head beats it.  These are
+    references, not floors (``md/PHASE5_PLAN.md`` §6).  Bonds are counted over
+    canonical pairs ``i < j``, the training denominator.
+    """
+    atoms = torch.cat([molecule.atom_types for molecule in molecules]).long()
+    charges = torch.cat([molecule.charges for molecule in molecules]).long()
+    bond_counts = torch.zeros(len(BOND_SYMBOLS), dtype=torch.long)
+    upper_indices: dict[int, torch.Tensor] = {}
+    for molecule in molecules:
+        n = int(molecule.atom_types.shape[0])
+        if n not in upper_indices:
+            upper_indices[n] = torch.triu_indices(n, n, offset=1)
+        rows, cols = upper_indices[n]
+        bond_counts += torch.bincount(molecule.bonds[rows, cols].long(), minlength=len(BOND_SYMBOLS))
+    atom_freq = frequencies(torch.bincount(atoms, minlength=len(ATOM_SYMBOLS)))
+    charge_freq = frequencies(torch.bincount(charges, minlength=len(CHARGE_SYMBOLS)))
+    bond_freq = frequencies(bond_counts)
+    bonded = bonded_frequencies(bond_counts)
+    nitrogen = atoms == ATOM_SYMBOLS.index("N")
+    return {
+        "molecules": len(molecules),
+        "atom": {"frequencies": dict(zip(ATOM_SYMBOLS, atom_freq.tolist())),
+                 "pooled_marginal_ce": entropy(atom_freq),
+                 "target_win_rate": target_win_probability(len(ATOM_SYMBOLS), beta)},
+        "charge": {"frequencies": dict(zip(CHARGE_SYMBOLS, charge_freq.tolist())),
+                   "pooled_marginal_ce": entropy(charge_freq),
+                   "target_win_rate": target_win_probability(len(CHARGE_SYMBOLS), beta),
+                   "charged_nitrogen_fraction": float((charges[nitrogen] != 1).double().mean())
+                   if bool(nitrogen.any()) else None},
+        "bond": {"pairs": int(bond_counts.sum()),
+                 "frequencies_all_pairs": dict(zip(BOND_SYMBOLS, bond_freq.tolist())),
+                 "frequencies_bonded_only": None if bonded is None else dict(zip(BOND_SYMBOLS[1:], bonded.tolist())),
+                 "pooled_marginal_ce": entropy(bond_freq),
+                 "bonded_only_marginal_ce": None if bonded is None else entropy(bonded),
+                 "target_win_rate": target_win_probability(len(BOND_SYMBOLS), beta)},
+    }
+
+
+def _print_class_statistics(stats: dict) -> None:
+    print(f"Training class statistics ({stats['molecules']} molecules; CE references are context-free, "
+          "not floors):", flush=True)
+    for name in ("atom", "charge", "bond"):
+        field = stats[name]
+        freqs = field.get("frequencies") or field["frequencies_all_pairs"]
+        print(f"  {name:6s} " + " ".join(f"{k}={v:.4f}" for k, v in freqs.items())
+              + f" | marginal CE {field['pooled_marginal_ce']:.3f} nats"
+              + f" | target-win rate {field['target_win_rate']:.4f}", flush=True)
+    print("  Do not read a low charge term as success: a constant-neutral head scores "
+          f"{stats['charge']['frequencies']['0']:.3f} accuracy. Read +1/-1 recall instead.", flush=True)
 
 
 def _sha256(path: Path) -> str:
@@ -133,7 +217,11 @@ def main() -> None:
     gumbel_config = GumbelPathConfig(
         tau_max=args.tau_max, lambda_decay=args.lambda_decay, beta=args.beta, init=args.sampler_init
     )
-    loss_weights = LossWeights(coord=args.coord_weight, atom=args.atom_weight)
+    full = args.fields == "all"
+    if not full and (args.charge_weight != 1.0 or args.bond_weight != 1.0):
+        raise ValueError("--charge-weight/--bond-weight need --fields all")
+    loss_weights = LossWeights(coord=args.coord_weight, atom=args.atom_weight,
+                               charge=args.charge_weight, bond=args.bond_weight)
 
     seed_everything(args.seed)
 
@@ -175,7 +263,8 @@ def main() -> None:
           f"{parameter_count / 1e6:.2f}M parameters", flush=True)
 
     run_metadata = {
-        "phase": "4: joint coordinates + atom types",
+        "phase": "5: joint coordinates + atom types + formal charges + bonds" if full
+                 else "4: joint coordinates + atom types",
         "dataset": "QM9",
         "train_source": str(train_raw.source_path),
         "validation_source": str(val_raw.source_path),
@@ -194,8 +283,13 @@ def main() -> None:
     if args.hash_sources:
         run_metadata["train_sha256"] = _sha256(train_raw.source_path)
         run_metadata["validation_sha256"] = _sha256(val_raw.source_path)
+    if full:
+        statistics = categorical_class_statistics(train_molecules, args.beta)
+        _print_class_statistics(statistics)
+        run_metadata["train_class_statistics"] = statistics
 
-    fit_joint_flow(
+    fit = fit_molecular_flow if full else fit_joint_flow
+    fit(
         model,
         train_loader,
         validation_loader,

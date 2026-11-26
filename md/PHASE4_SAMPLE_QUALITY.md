@@ -4,8 +4,13 @@
 molecule stability is 0.000, against 0.952 for QM9 itself. The cause is diagnosed as
 coordinate **precision**, not the absent bond and charge heads, and not a defect in the
 architecture or the flow-matching implementation. The step sweep in §7 adds one more
-thing it is not: Euler discretization.
-**Date:** 2026-11-24
+thing it is not: Euler discretization. **Update 2026-11-26:** budget and capacity
+(§9) each raise atom stability to 0.73–0.74 and molecule stability to about 0.02, and
+they tie; the effective coordinate error falls from ≈ 0.08 to ≈ 0.06–0.07 Å, still
+2–2.5× above what molecule stability needs. The memorization check is inconclusive a
+second time (§10), but §9 shows loss and sample quality moving together, which is the
+coupling a path or sampler defect would break.
+**Date:** 2026-11-24 (§9–§10: 2026-11-26)
 **Inputs:** `outputs/phase4/coord_atom_B32_3M_eval.json` and `..._samples.pt`, from
 `jobs/joint_eval.slurm` on `checkpoints/joint/coord_atom_B32_3M/best.pt` (93,713 steps)
 against `checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt`; 2,000 samples,
@@ -159,7 +164,9 @@ produce correctly ordered, element-specific bond lengths. What is wrong is the
 
 1. **Polar hydrogens are not attached.** H-O sits at 1.72 Å where it belongs at 0.96 Å,
    and H-N at 1.12 Å against 1.014 Å. Hydroxyl and amine hydrogens are placed as if
-   unbonded.
+   unbonded. *(Corrected in §9.4: the H-O median pools bonded and non-bonded contacts
+   below 2.0 Å and is bimodal, so "1.72 Å" is the heavier mode, not a bond length. The
+   defect itself stands, measured by nearest-neighbour type.)*
 2. **Heteroatoms are under-generated.** N at 0.032 and O at 0.044 against training
    frequencies of 0.057 and 0.077, and the C-O and C-N contact counts are roughly half
    of QM9's. The `uniform` start is far worse, dropping both to 0.005.
@@ -428,32 +435,280 @@ scale, the full-data B32_3M model's validation coordinate loss is 0.623 at `t` i
   cannot decide. Make memorization easier before reading stability: fewer molecules
   (`MOLECULES=32`) or more steps.
 
-## 9. Open items
+## 9. Measured: budget and capacity both help, and tie (answers §6.1 and §6.2)
+
+**Date:** 2026-11-26. **Source:** `jobs/joint_eval.slurm` on the `best.pt` of the two
+scale runs, committed as `outputs/phase4/coord_atom_L4H128_B32_S937500_eval.json` and
+`outputs/phase4/coord_atom_L9H256_3M_eval.json` (plus `..._samples.pt`). Same protocol
+as §3: 2,000 samples per `init`, 100 Euler steps, seed 0, so all three checkpoints
+draw the same atom counts and the same coordinate prior noise. Validation losses are
+on all 19,835 validation molecules with the fixed validation streams. The B32_3M
+column is §7's 100-step row (`coord_atom_B32_3M_steps100.json`), which is the same
+evaluation as §3.
+
+| Run | Capacity | Optimizer steps | Epochs | `best.pt` step |
+| --- | --- | --- | --- | --- |
+| `coord_atom_B32_3M` (§3) | 4 layers / 128, 1.06 M params | 93,750 | 31 | 93,713 |
+| **budget** `coord_atom_L4H128_B32_S937500` (§6.1) | 4 / 128, 1.06 M | 937,500 | ≈ 310 | 925,038 |
+| **capacity** `coord_atom_L9H256_3M` (§6.2) | 9 / 256, 8.79 M | 93,750 | 31 | 93,713 |
+
+Each run changes exactly one of budget and capacity against B32_3M, as §6 required.
+
+### 9.1 Losses: all of the gain is at late `t`
+
+Validation coordinate loss per time bin:
+
+| `t` bin | B32_3M | budget | capacity |
+| --- | --- | --- | --- |
+| [0.0, 0.1) | 0.720 | 0.719 | 0.720 |
+| [0.1, 0.2) | 0.881 | 0.881 | 0.881 |
+| [0.2, 0.3) | 1.066 | 1.066 | 1.066 |
+| [0.3, 0.4) | 1.260 | 1.260 | 1.260 |
+| [0.4, 0.5) | 1.411 | 1.407 | 1.408 |
+| [0.5, 0.6) | 1.451 | 1.444 | 1.446 |
+| [0.6, 0.7) | 1.351 | 1.331 | 1.335 |
+| [0.7, 0.8) | 1.096 | 1.012 | 1.022 |
+| **[0.8, 0.9)** | **0.623** | **0.434** | **0.439** |
+| **[0.9, 1.0)** | **0.453** | **0.274** | **0.307** |
+| overall | 1.031 | 0.983 | 0.988 |
+
+Atom cross-entropy at [0.8, 0.9) / [0.9, 1.0): 0.156 / 0.032 (B32_3M), 0.080 / 0.008
+(budget), 0.096 / 0.013 (capacity). Overall atom CE 0.389 / 0.371 / 0.375.
+
+Up to `t = 0.4` the three columns agree to three decimals. That part of the loss is the
+irreducible floor, where the noisy state does not determine the molecule, and no
+amount of training moves it. The improvement is confined to `t ≥ 0.6` and concentrated
+in the last two bins (−30 % and −40 % for budget). Time-averaging dilutes this to a 5 %
+change in the overall number. That is the caveat of §6.1 confirmed: the overall loss
+plateau said little about whether the endpoint geometry was improving.
+
+### 9.2 Sample quality
+
+`gumbel` start (the default):
+
+| Metric | B32_3M | budget | capacity | QM9 |
+| --- | --- | --- | --- | --- |
+| Atom stability | 0.593 | 0.732 | **0.743** | 0.993 |
+| Molecule stability | 0.0000 | **0.0200** | 0.0175 | 0.951 |
+| Molecule is one fragment (inferred bonds) | 0.118 | 0.321 | **0.345** | 1.000 |
+| One fragment at 1.6 Å / 1.8 Å (type-agnostic) | 0.545 / 0.736 | 0.768 / 0.879 | **0.850 / 0.948** | 1.000 / 1.000 |
+| Atoms with too few / too many bonds | 0.316 / 0.091 | 0.197 / 0.072 | 0.196 / 0.062 | 0.004 / 0.003 |
+| Hydrogens with no bond partner | 0.227 | 0.122 | 0.122 | 0.000 |
+| C-H median [IQR] (Å) | 1.109 [1.081–1.310] | 1.094 [1.078–1.127] | 1.095 [1.084–1.119] | 1.094 [1.091–1.097] |
+| C-H IQR width (Å) | 0.229 | 0.049 | **0.035** | 0.006 |
+| H whose nearest neighbour is H | 0.110 | 0.044 | 0.048 | 0.000 |
+| H + N + F count is even | 0.510 | 0.598 | 0.539 | 1.000 |
+| Atom-type TV to train | 0.059 | 0.045 | 0.051 | — |
+| W1, pooled pair distances (Å) | 0.026 | 0.034 | 0.041 | — |
+
+`uniform` start, for the record: atom 0.633 / 0.744 / 0.750, molecule 0.0005 / 0.0235 /
+0.0260, connected 0.164 / 0.294 / 0.301. The `uniform` column still drops N and O
+(0.012–0.015 each against 0.057 / 0.077), so §7's caveat about reading it applies
+unchanged, and `gumbel` stays the default.
+
+**Statistical resolution.** Molecule stability 0.0200 against 0.0175 is 40 against 35
+stable molecules of 2,000; the binomial standard error at that rate is about 0.003, so
+the two are tied. Atom stability (0.732 vs 0.743, about 19,000 atoms each) is closer to
+resolved but small. The C-H spread difference (0.049 vs 0.035 Å) is large.
+
+Sampler diagnostics stay clean in both runs: zero `SIMPLEXPROJ` activations, tangency
+error ≤ 7.2e-7, near-tie fraction 0.05–0.06 %. Diversity is unchanged: 327–328 excess
+distinct compositions and a within-count modal share of 0.21, against 345 / 0.21 for
+B32_3M. Neither lever traded diversity for precision.
+
+### 9.3 Effective coordinate error
+
+Reading the stabilities off the reference noise ladder (identical in all three reports,
+and equal to §4.1's within rounding), with linear interpolation between rungs:
+
+| Run | From atom stability | From molecule stability |
+| --- | --- | --- |
+| B32_3M | ≈ 0.08 Å | ≈ 0.08 Å |
+| budget | ≈ 0.058 Å | ≈ 0.073 Å |
+| capacity | ≈ 0.057 Å | ≈ 0.074 Å |
+| needed for molecule stability ≳ 0.5 | ≤ 0.03 Å | ≤ 0.03 Å |
+
+The two readings now disagree, where for B32_3M they coincided. Isotropic Gaussian noise
+spreads the error evenly over atoms; the model's error has become uneven. Most atoms
+improved, but a few badly placed atoms per molecule remain, and one is enough to fail
+the molecule. §9.4 identifies them. Either way the remaining gap is about 2–2.5×, down
+from 3–4×.
+
+### 9.4 Per element: polar hydrogens survived, and a correction to §4.2
+
+Stable fraction by element (`gumbel`):
+
+| Element | B32_3M | budget | capacity | QM9 |
+| --- | --- | --- | --- | --- |
+| H | 0.772 | 0.877 | 0.878 | 1.000 |
+| C | 0.359 | 0.553 | 0.581 | 0.989 |
+| N | 0.460 | 0.584 | 0.602 | 0.957 |
+| O | 0.425 | 0.648 | 0.618 | 0.999 |
+
+Of the O atoms, 34 % / 27 % / 30 % carry three inferred bonds, against none in QM9.
+The fraction of hydrogens whose nearest neighbour is O is 0.026 / 0.028 / 0.025 against
+0.041 in QM9, and for N it is 0.026 / 0.030 / 0.029 against 0.056. Heteroatoms are
+still under-generated: N 0.032 / 0.035 / 0.034 and O 0.044 / 0.055 / 0.050 against
+0.057 / 0.077, with C-O and C-N contacts at 1.06–1.36 and 0.90–1.06 per molecule
+against 1.94 and 1.72. **Both §4.2 defects improved with scale but survived it.**
+
+**Correction to §4.2 item 1.** "H-O sits at 1.72 Å" over-reads the table. The per-pair
+summary pools *every* H-O pair closer than 2.0 Å (`pair_distance_summary`), so in
+generated samples it mixes bonded pairs near 0.97 Å with non-bonded contacts near
+1.8 Å. QM9's geminal H···O contacts lie just above the cutoff, so the reference column
+holds bonded pairs only. The generated distribution is bimodal, and its median lands on
+whichever mode is heavier: 1.721 (B32_3M), 1.158 (budget), 1.737 (capacity), with
+q25 at 0.97–1.04 Å in every run. The defensible statement is the nearest-neighbour one
+above: too few hydrogens sit on O and N, and too many H-O contacts are non-bonded. It
+is not that hydroxyl bonds are drawn at 1.72 Å.
+
+A lead, not a conclusion: in the capacity run the O atoms produced by the `uniform`
+start are 0.933 stable against 0.618 for `gumbel`. `uniform` generates few O atoms
+(0.014), plausibly only where the context is unambiguous, so this may be a selection
+effect. It is consistent with §4.3's mechanism, where the element identity reaching the
+coordinate head is not crisp, but it does not test it.
+
+### 9.5 The pooled metric moved the wrong way
+
+The pooled pair-distance W1 got *worse* with scale (0.026 → 0.034 → 0.041 Å) while
+every validity metric improved. This is §1's trap from the other side: pooled geometry
+neither confirms nor refutes validity. It should not be used to rank checkpoints.
+
+### 9.6 Reading
+
+- **Both levers work, about equally.** 10× the optimizer steps at fixed 4/128 capacity
+  and 8.3× the parameters at a fixed budget each moved atom stability from 0.59 to
+  0.73–0.74, cut the C-H spread by 4.7–6.5×, and roughly tripled the connected
+  fraction. Neither came close to the target.
+- **Loss and samples moved together.** Across three checkpoints the late-`t` loss and
+  every sample metric changed monotonically in the same direction. This matters for
+  §6.4 and is taken up in §10.
+- **Late-`t` loss is a direction indicator, not a fine ranking.** Budget has the lower
+  late-`t` loss (0.274 vs 0.307) but slightly worse atom stability and C-H spread than
+  capacity.
+- **4/128 is saturated.** The budget run's validation total gained 0.0014 from epoch
+  250 to 310 (training logs). Capacity reached the same samples with a tenth of the
+  steps. So the next geometry lever is 9/256 with a longer schedule
+  (`jobs/joint_train_scaled.slurm` usage C), not more steps at 4/128.
+
+**Phase 5 recipe (gate G1 of `PHASE5_PLAN.md`), confirmed by the user 2026-11-26:**
+capacity, 9 layers / 256 hidden at 93,750 steps, batch 32, learning rate 1e-4.
+It wins two of G1's three criteria (atom stability, C-H IQR), ties the third
+(molecule stability), and is the starting point of any further scale-up. Its
+same-recipe Phase 4 baseline is `checkpoints/joint/coord_atom_L9H256_3M/best.pt`. Its
+checkpoints are about 95 MB and must not be pushed to GitHub. Its wall-clock time is not
+recorded here because the scale runs' training logs were not copied into
+`logs/phase4/`.
+
+## 10. Measured: the memorization check re-scored — inconclusive again (§8)
+
+**Date:** 2026-11-26. **Source:** `EVAL_ONLY=1 sbatch jobs/joint_overfit_check.slurm`.
+This re-scored the §8 run's `last.pt` (step 20,000) without retraining, with
+`--train-subset 256` and `--validation-split train`. Sampling used 500 `gumbel` samples
+at 500 steps, sizes drawn from the subset. Report:
+`outputs/phase4/joint_overfit_256_subset_eval.json`.
+
+Per-time coordinate loss. The overfit model is scored on the 256 molecules it trained
+on, and the full-data models on held-out validation molecules:
+
+| `t` bin | overfit, own training set (molecules) | B32_3M, validation | budget, validation |
+| --- | --- | --- | --- |
+| [0.0, 0.1) | 0.467 (31) | 0.720 | 0.719 |
+| [0.4, 0.5) | 1.025 (32) | 1.411 | 1.407 |
+| [0.7, 0.8) | 1.025 (20) | 1.096 | 1.012 |
+| **[0.8, 0.9)** | **0.584** (30) | **0.623** | 0.434 |
+| **[0.9, 1.0)** | **0.476** (24) | **0.453** | 0.274 |
+| overall | 0.776 | 1.031 | 0.983 |
+
+Samples against the subset reference (the first 256 training molecules, real
+geometries):
+
+| Metric | Overfit samples | Subset reference |
+| --- | --- | --- |
+| Atom stability | 0.576 | 0.989 |
+| Molecule stability | 0.008 | 0.961 |
+| Connected (inferred bonds) | 0.176 | 0.996 |
+| C-H median [IQR] (Å) | 1.142 [1.087–1.377] | 1.095 [1.093–1.097] |
+
+**By §8's rule this is the third row: inconclusive.** The late-`t` loss on the model's
+own training molecules is not far below B32_3M's held-out 0.623 / 0.453. At `[0.9, 1)`
+it is above it. The model has not memorized, so its stability cannot separate a defect
+from a scale problem.
+
+The verdict is robust to the obvious objection. The subset molecules are smaller (3–20
+atoms, mean 11.6, against 18.0 for the full split), and smaller molecules have a lower
+velocity variance at every `t`. That shows in the first bin, 0.467 against 0.720. A
+size-adjusted late-`t` comparison is therefore *less* favourable to the overfit model,
+not more. The bins hold 20–30 molecules each, so they are noisy, but not by the factor
+that "far below" would need.
+
+**The check is limited by optimizer steps, not data.** At 20,000 steps on 256 molecules
+(about 2,500 passes over each), the late-`t` loss matches B32_3M's held-out loss at
+93,713 steps on 96,663 molecules (31 passes each). It sits far above the budget model's
+held-out 0.274 at 925,038 steps. Showing the same molecules 80× more often bought nothing
+measurable; more optimizer steps bought a lot (§9.1). Reducing the molecule count alone
+may therefore not be enough.
+
+**What §6.4 was for is answered by §9 instead.** The check existed to catch one failure:
+a model that fits its targets while its samples do not land on them, meaning a path or
+sampler defect that scale cannot fix. §9 shows the opposite coupling. Between B32_3M and
+the two scale runs, late-`t` loss fell 30–40 % and every sample metric improved with it.
+With §7 (the integrator is not the cause), there is no evidence of a path or sampler
+defect at the current error level of about 0.06–0.07 Å. What remains unproven is
+narrower: that there is no floor *below* that level. Only a run that actually
+memorizes can show that the method reaches the ≤ 0.03 Å that molecule stability needs.
+
+**Retry** (new `NAME=joint_overfit_32`, so a fresh directory):
+`MOLECULES=32 STEPS=50000 sbatch jobs/joint_overfit_check.slurm`. The budget run
+measured about 2,000 optimizer steps per minute at batch 32 on full-size molecules
+(937,500 steps in ≈ 310 epochs × 1.5 min), so 50,000 steps is ≈ 25 min plus
+evaluation, inside the job's 1-hour limit. **The bar has moved.** "Memorized" now means
+late-`t` training loss far below the budget model's *held-out* 0.434 / 0.274, not merely
+below 0.623 / 0.453, because a model that has memorized must beat one that generalizes.
+
+**Consequence for Phase 5 (gate G0 of `PHASE5_PLAN.md`):** formally the "inconclusive
+again" row, under which implementation proceeds at the user's discretion and the
+training run waits. §9 is the reason to proceed.
+
+## 11. Open items
 
 1. ~~**Run §6.4 first**, then §6.3 (minutes), then §6.1 and §6.2 (hours to days).~~
    **§6.3 is done (2026-11-24):** the result is §7, and it is flat, so the step count is
-   settled and closed. **§6.4's first run is recorded in §8 and is inconclusive:** its
-   samples were mostly sizes outside the 256-molecule training subset, and it did not
-   report the per-time training loss that shows memorization. The fixed evaluation is
-   `EVAL_ONLY=1 sbatch jobs/joint_overfit_check.slurm`. It is still the result that
-   decides whether §6.1 and §6.2 are worth GPU-days. The §6.1 budget run
-   (`joint_train_scaled.slurm`, default 4/128 at 937,500 steps) was already submitted
-   before this was known.
+   settled and closed. **§6.1 and §6.2 are done (2026-11-26):** §9. Both help, they tie,
+   and 4/128 is saturated. **§6.4 has been run twice and is inconclusive both times**
+   (§8, §10): the model never memorized. The retry is
+   `MOLECULES=32 STEPS=50000 sbatch jobs/joint_overfit_check.slurm`, read against §10's
+   moved bar.
 2. **Re-run `jobs/joint_eval.slurm`** on any new checkpoint: it now reports stability,
    type-agnostic connectivity, per-element-pair distances and the noise ladder, so the
    comparison against this record is direct.
 3. **Record the numbers here** when they land, as a new section rather than by editing
-   §3, so the B32_3M row stays on the record. §7 is the first of those sections; add
-   later runs the same way, each as its own numbered section, renumbering this open-items
-   section so it stays last.
-4. **The polar-hydrogen and heteroatom defects (§4.2)** are specific enough to track
-   per iteration. If they survive a budget and capacity increase, revisit the
-   one-hot-ness of the categorical state at `t=1` (§4.3).
+   §3, so the B32_3M row stays on the record. §7, §9 and §10 are those sections so far;
+   add later runs the same way, each as its own numbered section, renumbering this
+   open-items section so it stays last.
+4. **The polar-hydrogen and heteroatom defects (§4.2) survived the budget and capacity
+   increase (§9.4),** improved but far from fixed. By this item's own trigger, §4.3's
+   question is now live: does the non-one-hot categorical state at `t=1` cap the
+   precision that the coordinate head can reach? It is a Phase 4 thread that runs in
+   parallel with Phase 5 and does not block it. Phase 5's per-field endpoint margins
+   make it measurable for charges and bonds too. **A second, measured mechanism for the
+   heteroatom half** (`PHASE5_PLAN.md` §12.5): the Gumbel sampler with the *exact*
+   context-free posterior generates N 0.014 and O 0.035 against 0.057 / 0.077. The
+   trained models' 0.034 / 0.050–0.055 therefore recover part of a deficit the sampler
+   itself creates. Under-generation is not purely a model-accuracy problem, and a
+   start or field change is a candidate lever alongside §4.3.
 5. **Phase 6 reconstruction** should use this metric as its floor: RDKit sanitization
    and bond perception will not recover molecules whose nearest-neighbour geometry is
-   off by 0.08 Å. Neither RDKit nor Open Babel is installed in `.venv`, which is why
-   the check here is distance-based and dependency-free.
+   off by 0.06–0.08 Å. RDKit 2025.09.2 is now installed in `.venv` (pinned in
+   `requirements.txt`); Open Babel is not, and is not needed. The check here stays
+   distance-based and dependency-free so that Phase 4 and Phase 5 numbers remain
+   comparable.
 6. **`outputs/` is gitignored** (`.gitignore:44`), so the JSON this file cites is not
    tracked by default; the Phase 4 artifacts were force-added. The same decision applies
    to the new runs (open item 4 of
    [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md)).
+7. **Next geometry run (Phase 4, not blocking Phase 5):** 9/256 with a longer schedule,
+   `LAYERS=9 HIDDEN=256 STEPS=<N> NAME=coord_atom_L9H256_S<N> sbatch
+   jobs/joint_train_scaled.slurm`. It changes budget on top of the chosen capacity,
+   which is now one variable, since capacity is fixed by §9. Copy its training log into
+   `logs/phase4/` so the wall-clock is on the record.

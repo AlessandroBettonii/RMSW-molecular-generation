@@ -12,6 +12,11 @@ for, and it describes itself for the checkpoint manifest.
   plus the Gumbel-Softmax atom-type path at the same time, scored with
   ``w_coord * MSE + w_atom * CE`` (Eq. 11 for atoms).  Gumbel noise comes
   from its own ``gumbel`` stream.
+* :class:`JointMolecularObjective` is Phase 5: Phase 4 plus formal charges
+  and undirected bonds on the same Gumbel-Softmax path, scored with four
+  Eq. 11 / MSE terms.  Charges and bonds draw from their own
+  ``charge_gumbel`` and ``bond_gumbel`` streams, so the coordinate and atom
+  draws are bitwise identical to Phase 4's at the same seeds.
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ from torch import nn
 try:
     from ..flows.categorical.gumbel_flow import GumbelPathConfig
     from ..flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig
-    from ..flows.joint_path import JointCoordinateAtomPath
+    from ..flows.joint_path import JointCoordinateAtomPath, JointMolecularPath, default_pair_mask
     from ..models.molecular_generator import ModelState
     from .losses import (
         LossReport,
@@ -37,7 +42,7 @@ try:
 except ImportError:  # Support the project's historical top-level import layout.
     from flows.categorical.gumbel_flow import GumbelPathConfig
     from flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig
-    from flows.joint_path import JointCoordinateAtomPath
+    from flows.joint_path import JointCoordinateAtomPath, JointMolecularPath, default_pair_mask
     from models.molecular_generator import ModelState
     from training.losses import (
         LossReport,
@@ -68,6 +73,8 @@ class PreparedBatch:
     atom_counts: torch.Tensor
     pair_mask: torch.Tensor | None
     atom_types: torch.Tensor | None = None
+    charges: torch.Tensor | None = None
+    bonds: torch.Tensor | None = None
 
     @property
     def size(self) -> int:
@@ -92,6 +99,20 @@ def _prepare_structure(batch: Mapping[str, Any], device: torch.device) -> Prepar
     if not bool(torch.isfinite(coords).all()):
         raise ValueError("batch coordinates contain non-finite values")
     return PreparedBatch(coords, atom_mask, atom_counts, pair_mask)
+
+
+def _attach_atom_types(prepared: PreparedBatch, batch: Mapping[str, Any], device: torch.device,
+                       atom_classes: int) -> None:
+    """Move ``atom_types`` onto ``prepared``; real atoms must hold valid class IDs."""
+    if "atom_types" not in batch:
+        raise ValueError("batch is missing required field: atom_types")
+    atom_types = batch["atom_types"].to(device=device, dtype=torch.long)
+    if atom_types.shape != prepared.atom_mask.shape:
+        raise ValueError("batch atom_types must have shape [B,N]")
+    real = atom_types[prepared.atom_mask]
+    if real.numel() and bool(((real < 0) | (real >= atom_classes)).any()):
+        raise ValueError(f"atom_types on real atoms must be in [0, {atom_classes})")
+    prepared.atom_types = atom_types
 
 
 def coordinate_only_model_state(
@@ -240,15 +261,7 @@ class JointCoordinateAtomObjective:
 
     def prepare_batch(self, batch: Mapping[str, Any], device: torch.device) -> PreparedBatch:
         prepared = _prepare_structure(batch, device)
-        if "atom_types" not in batch:
-            raise ValueError("batch is missing required field: atom_types")
-        atom_types = batch["atom_types"].to(device=device, dtype=torch.long)
-        if atom_types.shape != prepared.atom_mask.shape:
-            raise ValueError("batch atom_types must have shape [B,N]")
-        real = atom_types[prepared.atom_mask]
-        if real.numel() and bool(((real < 0) | (real >= self.path.atom_classes)).any()):
-            raise ValueError(f"atom_types on real atoms must be in [0, {self.path.atom_classes})")
-        prepared.atom_types = atom_types
+        _attach_atom_types(prepared, batch, device, self.path.atom_classes)
         return prepared
 
     def loss(
@@ -300,10 +313,143 @@ class JointCoordinateAtomObjective:
         }
 
 
+class JointMolecularObjective:
+    """Phase 5: coordinates, atom types, formal charges and bonds at a shared time.
+
+    ``L_total = w_coord L_coord + w_atom L_atom + w_charge L_charge + w_bond L_bond``.
+    The three categorical terms are the Eq. 11 cross-entropy of the clean
+    class against ``softmax(logits)``: atoms and charges over real atoms,
+    bonds over the canonical upper triangle, so each unordered pair counts
+    exactly once and a one-atom molecule contributes no bond term.  The
+    bond-term denominator is ``LossReport.valid_pairs``.
+
+    No class weighting inside any term: the 88 % ``NO_BOND`` imbalance is
+    reported by class-resolved diagnostics, not hidden by a weight (see
+    ``md/PHASE5_PLAN.md`` §7).
+    """
+
+    name = "joint_coordinate_atom_charge_bond"
+    streams = ("coordinate", "gumbel", "charge_gumbel", "bond_gumbel")
+    terms = ("coord", "atom", "charge", "bond")
+
+    def __init__(
+        self,
+        coordinate_config: CoordinatePathConfig | None = None,
+        gumbel_config: GumbelPathConfig | None = None,
+        weights: LossWeights | None = None,
+    ):
+        self.path = JointMolecularPath(coordinate_config, gumbel_config)
+        self.weights = weights or LossWeights()
+
+    @property
+    def gumbel_config(self) -> GumbelPathConfig:
+        return self.path.gumbel_config
+
+    def prepare_batch(self, batch: Mapping[str, Any], device: torch.device) -> PreparedBatch:
+        prepared = _prepare_structure(batch, device)
+        _attach_atom_types(prepared, batch, device, self.path.atom_classes)
+        missing = [name for name in ("charges", "bonds") if name not in batch]
+        if missing:
+            raise ValueError(f"batch is missing required fields: {', '.join(missing)}")
+        mask = prepared.atom_mask
+        charges = batch["charges"].to(device=device, dtype=torch.long)
+        if charges.shape != mask.shape:
+            raise ValueError("batch charges must have shape [B,N]")
+        real = charges[mask]
+        if real.numel() and bool(((real < 0) | (real >= self.path.charge_classes)).any()):
+            raise ValueError(f"charges on real atoms must be in [0, {self.path.charge_classes})")
+        bonds = batch["bonds"].to(device=device, dtype=torch.long)
+        batch_size, nodes = mask.shape
+        if bonds.shape != (batch_size, nodes, nodes):
+            raise ValueError("batch bonds must have shape [B,N,N]")
+        pair_mask = prepared.pair_mask if prepared.pair_mask is not None else default_pair_mask(mask)
+        valid = bonds[pair_mask]
+        if valid.numel() and bool(((valid < 0) | (valid >= self.path.bond_classes)).any()):
+            raise ValueError(f"bonds on valid pairs must be in [0, {self.path.bond_classes})")
+        # The batcher densifies bonds symmetrically, so an asymmetric clean label
+        # matrix is a data-layer regression: catch it here, at the boundary.
+        on_pairs = torch.where(pair_mask, bonds, torch.zeros_like(bonds))
+        if not torch.equal(on_pairs, on_pairs.transpose(1, 2)):
+            raise ValueError("clean bond labels must be symmetric on valid pairs")
+        prepared.charges = charges
+        prepared.bonds = bonds
+        return prepared
+
+    def loss(
+        self, model: nn.Module, batch: PreparedBatch, generators: Mapping[str, torch.Generator]
+    ) -> LossReport:
+        if batch.atom_types is None or batch.charges is None or batch.bonds is None:
+            raise ValueError("joint molecular objective needs atom_types, charges and bonds; use prepare_batch")
+        noisy = self.path.sample(
+            batch.coords,
+            batch.atom_types,
+            batch.charges,
+            batch.bonds,
+            batch.atom_mask,
+            batch.atom_counts,
+            batch.pair_mask,
+            coordinate_generator=generators["coordinate"],
+            gumbel_generator=generators["gumbel"],
+            charge_generator=generators["charge_gumbel"],
+            bond_generator=generators["bond_gumbel"],
+        )
+        assert noisy.upper_mask is not None and noisy.charge_labels is not None and noisy.bond_labels is not None
+        prediction = model(noisy.state, noisy.time)
+        mask = batch.atom_mask
+        batch_size, nodes = mask.shape
+        velocity = _prediction_field(prediction, "coord_velocity", tuple(batch.coords.shape))
+        atom_logits = _prediction_field(prediction, "atom_logits", (batch_size, nodes, self.path.atom_classes))
+        charge_logits = _prediction_field(prediction, "charge_logits",
+                                          (batch_size, nodes, self.path.charge_classes))
+        bond_logits = _prediction_field(prediction, "bond_logits",
+                                        (batch_size, nodes, nodes, self.path.bond_classes))
+        if not torch.allclose(bond_logits, bond_logits.transpose(1, 2)):
+            raise ValueError("bond logits must be symmetric across atom pairs")
+        upper = noisy.upper_mask
+        coord = coordinate_velocity_loss(velocity, noisy.coord_target, mask)
+        atom = categorical_cross_entropy(atom_logits, noisy.atom_labels, mask=mask)
+        charge = categorical_cross_entropy(charge_logits, noisy.charge_labels, mask=mask)
+        bond = categorical_cross_entropy(bond_logits, noisy.bond_labels, mask=upper)
+        return combine_losses(
+            self.weights,
+            coord=coord,
+            atom=atom,
+            charge=charge,
+            bond=bond,
+            molecules=batch.size,
+            valid_atoms=int(mask.sum()),
+            valid_pairs=int(upper.sum()),
+        )
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "coordinate_path_config": asdict(self.path.coordinate_config),
+            "gumbel_path_config": self.gumbel_config.to_dict(),
+            "loss_weights": self.weights.to_dict(),
+            "loss_reduction": LOSS_REDUCTION + "; bonds: canonical upper-triangle pairs i < j, each counted once",
+            "objective": self.name,
+            "loss_terms": list(self.terms),
+            "time_sampling": "t ~ Uniform[0,1] per molecule, shared by all four fields, "
+                             "drawn from the coordinate stream before the coordinate noise",
+            "rng_streams": {
+                "coordinate": "training time, then centered Gaussian coordinate noise",
+                "gumbel": "Eq. 9 Gumbel noise for atom types, one K=5 vector per real atom (as in Phase 4)",
+                "charge_gumbel": "Eq. 9 Gumbel noise for formal charges, one K=3 vector per real atom",
+                "bond_gumbel": "Eq. 9 Gumbel noise for bonds, one K=5 vector per canonical pair i < j, "
+                               "mirrored to (j, i)",
+            },
+            "model_inputs": ["coords_t", "atom_features_t", "charge_features_t", "bond_features_t", "time",
+                             "atom_mask", "pair_mask", "atom_counts"],
+            "categorical_inputs": "atom, charge and bond features are Eq. 9 Gumbel-Softmax states "
+                                  "(no clean labels); bond states are bitwise symmetric with a zero diagonal",
+        }
+
+
 __all__ = [
     "LOSS_REDUCTION",
     "CoordinateObjective",
     "JointCoordinateAtomObjective",
+    "JointMolecularObjective",
     "PreparedBatch",
     "TrainingObjective",
     "coordinate_only_model_state",

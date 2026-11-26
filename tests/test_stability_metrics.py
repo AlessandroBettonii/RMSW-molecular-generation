@@ -15,8 +15,11 @@ from evaluation.stability_metrics import (
     bond_orders,
     bond_thresholds,
     connectivity_rate,
+    bond_geometry_agreement,
+    bond_valence_consistency,
     pair_distance_summary,
     stability_summary,
+    stability_variants,
 )
 
 H, C, N, O, F = range(5)
@@ -148,6 +151,110 @@ class PairDistanceTests(unittest.TestCase):
         self.assertAlmostEqual(summary["C-C"]["median"], 1.20, places=6)
         self.assertNotIn("H-C", summary)
         self.assertIn("H-H", summary)  # geminal H...H in methane at ~1.78 A
+
+
+
+NEGATIVE, NEUTRAL, POSITIVE = range(3)  # charge classes (qm9_preprocessing.CHARGE_VALUES order)
+
+
+def _tetrahedral(centre: int, bond: float):
+    s = bond / math.sqrt(3.0)
+    return ([[0, 0, 0], [s, s, s], [s, -s, -s], [-s, s, -s], [-s, -s, s]], [centre, H, H, H, H])
+
+
+def _methyl(ch: float = 1.09):
+    # Planar CH3: three bonds on carbon, H-H 1.89 Å (unbonded).
+    angles = [0.0, 2 * math.pi / 3, 4 * math.pi / 3]
+    return ([[0, 0, 0]] + [[ch * math.cos(a), ch * math.sin(a), 0.0] for a in angles], [C, H, H, H])
+
+
+def _aromatic_ring(ring_size: int, hetero: int):
+    """Classes, neutral charges and a bond matrix: a ring of aromatic bonds, one H on every ring carbon."""
+    classes = [hetero] + [C] * (ring_size - 1)
+    edges = [(i, (i + 1) % ring_size, 4) for i in range(ring_size)]
+    for carbon in range(1, ring_size):
+        classes.append(H)
+        edges.append((carbon, len(classes) - 1, 1))
+    n = len(classes)
+    bonds = torch.zeros((1, n, n), dtype=torch.long)
+    for i, j, order in edges:
+        bonds[0, i, j] = bonds[0, j, i] = order
+    return (torch.tensor([classes]), torch.full((1, n), NEUTRAL), torch.ones((1, n), dtype=torch.bool), bonds)
+
+
+class ChargeAwareStabilityTests(unittest.TestCase):
+    def test_ammonium_is_stable_only_when_its_charge_is_read(self) -> None:
+        coords, classes, mask = _batch([_tetrahedral(N, 1.01)])
+        charges = torch.tensor([[POSITIVE, NEUTRAL, NEUTRAL, NEUTRAL, NEUTRAL]])
+        neutral = stability_summary(coords, classes, mask)
+        aware = stability_summary(coords, classes, mask, charges=charges, valences="charge_aware")
+        self.assertEqual(neutral["molecule_stability"], 0.0)
+        self.assertEqual(neutral["per_type"]["N"]["stable_fraction"], 0.0)
+        self.assertEqual(aware["molecule_stability"], 1.0)
+        self.assertEqual(aware["over_valent_atom_fraction"], 0.0)
+        # A neutral-labelled N with four bonds stays over-valent under the charge-aware table.
+        unlabelled = stability_summary(coords, classes, mask, charges=torch.full_like(charges, NEUTRAL),
+                                       valences="charge_aware")
+        self.assertEqual(unlabelled["molecule_stability"], 0.0)
+        self.assertEqual(unlabelled["over_valent_atom_fraction"], 1 / 5)
+
+    def test_the_neutral_variant_ignores_charges_and_is_unchanged(self) -> None:
+        coords, classes, mask = _batch([_tetrahedral(N, 1.01), _methane(), _methyl()])
+        charges = torch.randint(0, 3, classes.shape, generator=torch.Generator().manual_seed(0))
+        self.assertEqual(stability_summary(coords, classes, mask),
+                         stability_summary(coords, classes, mask, charges=charges, valences="neutral"))
+
+    def test_permissive_also_relaxes_neutral_atoms(self) -> None:
+        coords, classes, mask = _batch([_methyl()])
+        charges = torch.full(classes.shape, NEUTRAL)
+        self.assertEqual(stability_summary(coords, classes, mask, charges=charges,
+                                           valences="charge_aware")["molecule_stability"], 0.0)
+        self.assertEqual(stability_summary(coords, classes, mask, charges=charges,
+                                           valences="permissive")["molecule_stability"], 1.0)
+
+    def test_variants_are_returned_together_and_charge_tables_need_charges(self) -> None:
+        coords, classes, mask = _batch([_methane()])
+        with self.assertRaisesRegex(ValueError, "charges"):
+            stability_summary(coords, classes, mask, valences="charge_aware")
+        with self.assertRaises(ValueError):
+            stability_summary(coords, classes, mask, valences="unknown")
+        self.assertEqual(set(stability_variants(coords, classes, mask, None)), {"neutral"})
+        variants = stability_variants(coords, classes, mask, torch.full(classes.shape, NEUTRAL))
+        self.assertEqual(set(variants), {"neutral", "charge_aware", "permissive"})
+        self.assertEqual(variants["charge_aware"]["valences"], "charge_aware")
+        self.assertIn("charged-atom", variants["charge_aware"]["convention"])
+
+
+class PredictedBondCheckTests(unittest.TestCase):
+    def test_pyridine_passes_and_furan_fails_under_the_aromatic_1_5_convention(self) -> None:
+        classes, charges, mask, bonds = _aromatic_ring(6, N)
+        pyridine = bond_valence_consistency(bonds, classes, charges, mask)
+        self.assertEqual((pyridine["atom_valence_ok"], pyridine["molecule_valence_ok"]), (1.0, 1.0))
+        self.assertEqual(pyridine["connected_rate"], 1.0)
+        classes, charges, mask, bonds = _aromatic_ring(5, O)
+        furan = bond_valence_consistency(bonds, classes, charges, mask)
+        self.assertEqual(furan["molecule_valence_ok"], 0.0)
+        self.assertAlmostEqual(furan["atom_valence_ok"], 8 / 9)  # only the O: 1.5 + 1.5 = 3 != 2
+        self.assertAlmostEqual(furan["over_valent_atom_fraction"], 1 / 9)
+
+    def test_asymmetric_predicted_bonds_are_rejected(self) -> None:
+        classes, charges, mask, bonds = _aromatic_ring(6, N)
+        bonds[0, 0, 1] = 1
+        with self.assertRaises(ValueError):
+            bond_valence_consistency(bonds, classes, charges, mask)
+
+    def test_bond_geometry_agreement_on_real_geometry(self) -> None:
+        coords, classes, mask = _batch([_methane()])
+        bonds = torch.zeros((1, 5, 5), dtype=torch.long)
+        bonds[0, 0, 1:] = bonds[0, 1:, 0] = 1
+        agreement = bond_geometry_agreement(bonds, coords, classes, mask)
+        self.assertEqual((agreement["edge_precision"], agreement["edge_recall"], agreement["order_agreement"]),
+                         (1.0, 1.0, 1.0))
+        self.assertEqual(agreement["molecules_with_identical_graph"], 1.0)
+        bonds[0, 0, 4] = bonds[0, 4, 0] = 0
+        missing = bond_geometry_agreement(bonds, coords, classes, mask)
+        self.assertEqual((missing["edge_precision"], missing["edge_recall"]), (1.0, 0.75))
+        self.assertEqual(missing["molecules_with_identical_graph"], 0.0)
 
 
 if __name__ == "__main__":

@@ -600,5 +600,80 @@ class CategoricalLossTests(unittest.TestCase):
                                       mask=torch.ones(1, 2, dtype=torch.bool))
 
 
+
+def _bayes_oracle(path: GumbelSoftmaxPath, law: torch.Tensor, mask: torch.Tensor):
+    """Exact posterior ``p(k | x_t) ∝ law_k p(x_t | k)`` for independent variables (no context)."""
+    log_law = law.log().to(torch.float32)
+
+    def denoiser(x, time):
+        return path.class_log_likelihood(x.clamp_min(1e-30), time, mask) + log_law
+
+    return denoiser
+
+
+def _frequencies(classes: torch.Tensor, num_classes: int) -> torch.Tensor:
+    counts = torch.bincount(classes.flatten(), minlength=num_classes).double()
+    return counts / counts.sum()
+
+
+class ChargeAndBondRecoveryTests(unittest.TestCase):
+    """Phase 5 closes open item 5 of md/GUMBEL_SAMPLER_INITIALIZATION.md: charge-shaped (K=3)
+    and bond-shaped ([B,N,N,K] on the upper triangle) recovery of a known law with the exact
+    posterior, for both starts.  Measured 2026-11-26; recorded in md/PHASE5_PLAN.md §12.4."""
+
+    def setUp(self) -> None:
+        self.path = GumbelSoftmaxPath()
+
+    def test_charge_shaped_law_is_approached_from_the_gumbel_start_and_collapses_from_uniform(self) -> None:
+        law = torch.tensor([0.2, 0.5, 0.3])
+        mask = torch.ones(8000, 1, dtype=torch.bool)
+        oracle = _bayes_oracle(self.path, law, mask)
+        gumbel = self.path.sample(oracle, mask, 3, steps=100, generator=torch.Generator().manual_seed(0))
+        generated = _frequencies(gumbel.classes, 3)
+        self.assertEqual(int((generated > 0).sum()), 3)
+        self.assertLess(0.5 * float((generated - law.double()).abs().sum()), 0.1)  # measured 0.056
+        self.assertLess(gumbel.max_tangency_error, 1e-6)
+        uniform = self.path.sample(oracle, mask, 3, steps=100, init="uniform")
+        self.assertEqual(set(uniform.classes.flatten().tolist()), {1})  # one trajectory: argmax of the law
+
+    def test_bond_shaped_law_is_approached_on_the_upper_triangle(self) -> None:
+        law = torch.tensor([0.4, 0.3, 0.15, 0.1, 0.05])
+        atom_mask = torch.ones(160, 12, dtype=torch.bool)
+        pair_mask = atom_mask[:, :, None] & atom_mask[:, None, :] & ~torch.eye(12, dtype=torch.bool)[None]
+        upper = upper_pair_mask(pair_mask)
+        oracle = _bayes_oracle(self.path, law, upper)
+        for init in ("gumbel", "uniform"):
+            # The sampler's bond loop: start on the upper triangle, step there, copy to (j, i).
+            state = mirror_upper_triangle(self.path.initial_state(
+                upper, 5, generator=torch.Generator().manual_seed(1), init=init), upper)
+            for index in range(100):
+                time = torch.full((160,), index / 100)
+                probabilities = torch.softmax(oracle(state, time), dim=-1)
+                state = mirror_upper_triangle(self.path.euler_step(state, probabilities, time, 0.01, upper).state,
+                                              upper)
+                self.assertTrue(torch.equal(state, state.transpose(1, 2)))
+            generated = _frequencies(state[upper].argmax(-1), 5)
+            tv = 0.5 * float((generated - law.double()).abs().sum())
+            if init == "gumbel":
+                self.assertEqual(int((generated > 0).sum()), 5)
+                self.assertLess(tv, 0.12)  # measured 0.084-0.090
+            else:
+                self.assertEqual(int((generated > 0).sum()), 1)
+
+    def test_rare_classes_are_suppressed_even_by_the_exact_posterior(self) -> None:
+        # A measured property of the sampler, not a defect of Phase 5 code: with a
+        # context-free posterior, the replicator field amplifies the majority class,
+        # and classes near QM9's charge rarity (0.4 %, 1.1 %) do not survive.  A
+        # trained head can only beat this through molecular context, so generated
+        # charge and rare bond frequencies must be read against it.
+        law = torch.tensor([0.00388, 0.98539, 0.01073])
+        mask = torch.ones(20000, 1, dtype=torch.bool)
+        samples = self.path.sample(_bayes_oracle(self.path, law, mask), mask, 3, steps=100,
+                                   generator=torch.Generator().manual_seed(0))
+        generated = _frequencies(samples.classes, 3)
+        self.assertLess(float(generated[0]), 0.1 * float(law[0]))
+        self.assertLess(float(generated[2]), 0.1 * float(law[2]))
+
+
 if __name__ == "__main__":
     unittest.main()

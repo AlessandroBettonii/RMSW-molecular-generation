@@ -1,4 +1,4 @@
-"""Trainer with the Phase 4 joint objective: epochs, validation, checkpoints, resume."""
+"""Trainer with the Phase 4 and Phase 5 joint objectives: epochs, validation, checkpoints, resume."""
 
 from __future__ import annotations
 
@@ -10,17 +10,18 @@ import torch
 
 from flows.categorical.gumbel_flow import GumbelPathConfig
 from training.losses import LossWeights
-from training.objectives import CoordinateObjective, JointCoordinateAtomObjective
+from training.objectives import CoordinateObjective, JointCoordinateAtomObjective, JointMolecularObjective
 from training.trainer import (
     TrainingConfig,
     fit_coordinate_flow,
     fit_joint_flow,
+    fit_molecular_flow,
     read_checkpoint,
     train_epoch,
     validate_epoch,
 )
 
-from test_joint_path import _ZeroModel, make_batch, small_model
+from test_joint_path import _ZeroModel, make_batch, make_full_batch, small_model
 
 
 def _loader(seed: int = 0) -> list[dict[str, torch.Tensor]]:
@@ -79,8 +80,12 @@ class JointValidationTests(unittest.TestCase):
 
     def test_stream_seeds_are_distinct(self) -> None:
         config = TrainingConfig()
-        self.assertEqual(config.training_stream_seeds(), {"coordinate": 101, "gumbel": 401})
-        self.assertEqual(config.validation_stream_seeds(), {"coordinate": 1_000_003, "gumbel": 1_000_506})
+        # Phase 4's coordinate and gumbel seeds are unchanged by Phase 5's two new streams.
+        self.assertEqual(config.training_stream_seeds(),
+                         {"coordinate": 101, "gumbel": 401, "charge_gumbel": 601, "bond_gumbel": 701})
+        self.assertEqual(config.validation_stream_seeds(),
+                         {"coordinate": 1_000_003, "gumbel": 1_000_506,
+                          "charge_gumbel": 1_000_610, "bond_gumbel": 1_000_712})
         with self.assertRaises(ValueError):
             TrainingConfig(coordinate_seed=5, gumbel_seed=5)
 
@@ -147,6 +152,95 @@ class JointFitTests(unittest.TestCase):
                                _constant_lr_config(epochs=None, max_optimizer_steps=2),
                                device="cpu", checkpoint_dir=directory,
                                resume_from=Path(directory) / "last.pt")
+
+
+def _full_loader(seed: int = 0) -> list[dict[str, torch.Tensor]]:
+    return [make_full_batch([4, 6, 5], seed=seed), make_full_batch([3, 2], seed=seed + 1),
+            make_full_batch([7, 1, 5, 4], seed=seed + 2)]
+
+
+class Phase5SeedTests(unittest.TestCase):
+    def test_new_seeds_resolve_distinctly_and_are_recorded(self) -> None:
+        config = TrainingConfig(seed=10)
+        recorded = config.to_dict()
+        self.assertEqual((recorded["charge_gumbel_seed"], recorded["bond_gumbel_seed"]), (611, 711))
+        self.assertEqual((recorded["validation_charge_gumbel_seed"], recorded["validation_bond_gumbel_seed"]),
+                         (1_000_013 + 607, 1_000_013 + 709))
+        self.assertEqual(len(set(config.training_stream_seeds().values())), 4)
+        self.assertEqual(len(set(config.validation_stream_seeds().values())), 4)
+
+    def test_colliding_seeds_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            TrainingConfig(charge_gumbel_seed=401)  # the atom stream's default
+        with self.assertRaises(ValueError):
+            TrainingConfig(validation_bond_gumbel_seed=1_000_506)
+
+
+class Phase5FitTests(unittest.TestCase):
+    def test_a_two_step_four_term_fit_runs_and_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            model = small_model()
+            charge_head = model.charge_head.projection[-1].weight.detach().clone()
+            bond_head = model.bond_head.projection[-1].weight.detach().clone()
+            history = fit_molecular_flow(model, _full_loader(), _full_loader(seed=10),
+                                         _constant_lr_config(epochs=None, max_optimizer_steps=2),
+                                         device="cpu", checkpoint_dir=directory, log_interval=1)
+            checkpoint = read_checkpoint(Path(directory) / "last.pt")
+        self.assertEqual(checkpoint["objective"], "joint_coordinate_atom_charge_bond")
+        self.assertEqual(checkpoint["loss_terms"], ["coord", "atom", "charge", "bond"])
+        for stream in ("coordinate", "gumbel", "charge_gumbel", "bond_gumbel"):
+            self.assertIn(f"{stream}_generator", checkpoint["rng_state"])
+        self.assertEqual(checkpoint["training_config"]["bond_gumbel_seed"], 701)
+        train = history[0]["train"]
+        self.assertEqual(set(train), {"coord", "atom", "charge", "bond", "total", "molecules", "valid_atoms",
+                                      "valid_pairs", "optimizer_steps"})
+        self.assertEqual(train["valid_pairs"], 6 + 15 + 10 + 3 + 1)  # first two batches: [4,6,5] and [3,2]
+        self.assertFalse(torch.equal(charge_head, model.charge_head.projection[-1].weight))
+        self.assertFalse(torch.equal(bond_head, model.bond_head.projection[-1].weight))
+
+    def test_validation_reports_four_terms_and_pairs(self) -> None:
+        seeds = TrainingConfig().validation_stream_seeds()
+        result = validate_epoch(small_model(), _full_loader(), device="cpu", objective=JointMolecularObjective(),
+                                seeds=seeds)
+        self.assertEqual(result["valid_pairs"], 6 + 15 + 10 + 3 + 1 + 21 + 0 + 10 + 6)
+        self.assertEqual(result, validate_epoch(small_model(), _full_loader(), device="cpu",
+                                                objective=JointMolecularObjective(), seeds=seeds))
+
+    def test_resume_continues_exactly(self) -> None:
+        straight = small_model()
+        fit_molecular_flow(straight, _full_loader(), None, _constant_lr_config(epochs=None, max_optimizer_steps=5),
+                           device="cpu")
+        with tempfile.TemporaryDirectory() as directory:
+            fit_molecular_flow(small_model(), _full_loader(), _full_loader(seed=10),
+                               _constant_lr_config(epochs=None, max_optimizer_steps=2),
+                               device="cpu", checkpoint_dir=directory)
+            resumed = small_model()
+            torch.manual_seed(123)
+            fit_molecular_flow(resumed, _full_loader(), _full_loader(seed=10),
+                               _constant_lr_config(epochs=None, max_optimizer_steps=5),
+                               device="cpu", checkpoint_dir=directory, resume_from=Path(directory) / "last.pt")
+        expected, actual = _weights(straight), _weights(resumed)
+        for name in expected:
+            self.assertTrue(torch.allclose(expected[name], actual[name], atol=1e-6), name)
+
+    def test_resume_across_phases_or_weights_is_refused_naming_the_field(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            fit_joint_flow(small_model(), _full_loader(), _full_loader(seed=10),
+                           _constant_lr_config(epochs=None, max_optimizer_steps=1),
+                           device="cpu", checkpoint_dir=directory)
+            with self.assertRaisesRegex(ValueError, "objective"):
+                fit_molecular_flow(small_model(), _full_loader(), _full_loader(seed=10),
+                                   _constant_lr_config(epochs=None, max_optimizer_steps=2), device="cpu",
+                                   checkpoint_dir=directory, resume_from=Path(directory) / "last.pt")
+        with tempfile.TemporaryDirectory() as directory:
+            fit_molecular_flow(small_model(), _full_loader(), _full_loader(seed=10),
+                               _constant_lr_config(epochs=None, max_optimizer_steps=1),
+                               device="cpu", checkpoint_dir=directory)
+            with self.assertRaisesRegex(ValueError, "loss_weights"):
+                fit_molecular_flow(small_model(), _full_loader(), _full_loader(seed=10),
+                                   _constant_lr_config(epochs=None, max_optimizer_steps=2),
+                                   loss_weights=LossWeights(atom=0.2), device="cpu",
+                                   checkpoint_dir=directory, resume_from=Path(directory) / "last.pt")
 
 
 if __name__ == "__main__":

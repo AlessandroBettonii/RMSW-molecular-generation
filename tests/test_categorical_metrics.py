@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 
 import torch
 
 from evaluation.categorical_metrics import (
+    BOND_SYMBOLS,
+    CHARGE_SYMBOLS,
+    bond_class_counts,
+    bond_summary,
+    bonded_frequencies,
+    charge_element_breakdown,
+    charge_summary,
+    entropy,
+    recall_precision,
+    upper_valid_pairs,
     class_counts,
     composition_string,
     diversity_summary,
@@ -74,6 +85,53 @@ class CategoricalMetricTests(unittest.TestCase):
         self.assertEqual(stats["H"]["nn_type_fraction"]["C"], 1.0)
         self.assertAlmostEqual(stats["C"]["nn_distance_median"], d, places=6)
         self.assertEqual(stats["N"], {"atoms": 0})
+
+
+class ChargeAndBondMetricTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Molecule 0: 3 atoms with garbage (4) on the diagonal; molecule 1: 2 atoms + padding.
+        self.mask = torch.tensor([[True, True, True], [True, True, False]])
+        self.bonds = torch.tensor([[[4, 1, 2], [1, 4, 0], [2, 0, 4]],
+                                   [[0, 3, 0], [3, 0, 0], [0, 0, 0]]])
+
+    def test_bond_counts_use_each_canonical_pair_once(self) -> None:
+        self.assertEqual(int(upper_valid_pairs(self.mask).sum()), 3 + 1)
+        self.assertEqual(bond_class_counts(self.bonds, self.mask).tolist(), [1, 1, 1, 1, 0])
+
+    def test_bonded_only_frequencies_and_the_summary(self) -> None:
+        bonded = bonded_frequencies(torch.tensor([10, 2, 1, 1, 0]))
+        self.assertEqual(bonded.tolist(), [0.5, 0.25, 0.25, 0.0])
+        self.assertIsNone(bonded_frequencies(torch.tensor([5, 0, 0, 0, 0])))
+        summary = bond_summary(self.bonds, self.mask)
+        self.assertEqual(summary["pairs"], 4)
+        self.assertEqual(summary["bonded_pairs_per_molecule"], 3 / 2)
+        self.assertEqual(summary["molecules_with_triple_bond"], 0.5)
+        self.assertEqual(summary["molecules_with_aromatic_bond"], 0.0)  # the diagonal 4s never count
+        self.assertEqual(set(summary["frequencies_all_pairs"]), set(BOND_SYMBOLS))
+
+    def test_charge_breakdown_by_element_and_summary(self) -> None:
+        types = torch.tensor([[N, N, C, O], [N, H, H, H]])
+        charges = torch.tensor([[2, 0, 2, 1], [1, 1, 1, 0]])  # classes: 0 = -1, 1 = 0, 2 = +1
+        mask = torch.tensor([[True, True, True, True], [True, True, True, False]])
+        self.assertEqual(charge_element_breakdown(types, charges, mask), {"N+": 1, "N-": 1, "C+": 1})
+        summary = charge_summary(types, charges, mask)
+        self.assertEqual(set(summary["frequencies"]), set(CHARGE_SYMBOLS))
+        self.assertEqual(summary["molecules_with_a_charged_atom"], 0.5)
+        self.assertEqual(summary["net_charge_zero_rate"], 0.5)  # +1 -1 +1 = +1; second molecule neutral
+
+    def test_recall_precision_and_entropy(self) -> None:
+        predicted = torch.tensor([0, 0, 1, 1, 0])
+        labels = torch.tensor([0, 1, 1, 1, 2])
+        result = recall_precision(predicted, labels, torch.ones(5, dtype=torch.bool), ("a", "b", "c"))
+        self.assertEqual(result["a"], {"support": 1, "predicted": 3, "recall": 1.0, "precision": 1 / 3})
+        self.assertEqual(result["b"]["recall"], 2 / 3)
+        self.assertEqual(result["c"], {"support": 1, "predicted": 0, "recall": 0.0, "precision": None})
+        self.assertAlmostEqual(entropy(torch.tensor([0.5, 0.5, 0.0])), math.log(2))
+
+    def test_margin_summary_on_bond_margins_counts_upper_pairs(self) -> None:
+        margin = torch.rand(2, 3, 3, generator=torch.Generator().manual_seed(0))
+        summary = margin_summary(margin, upper_valid_pairs(self.mask))
+        self.assertEqual(summary["variables"], 4)
 
 
 if __name__ == "__main__":

@@ -4,13 +4,18 @@
 #SBATCH --job-name=joint_eval
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=00:10:00
+#SBATCH --time=00:20:00
 #SBATCH --output=logs/joint_eval_%j.out
 #SBATCH --error=logs/joint_eval_%j.err
 
-# Phase 4 evaluation: validation losses on fixed draws (paired with the
+# Joint evaluation: validation losses on fixed draws (paired with the
 # coordinate release checkpoint) and sampling from both init values.
 # Usage: sbatch jobs/joint_eval.slurm [joint_checkpoint.pt [coordinate_checkpoint.pt]]
+#
+# Works for Phase 4 (coordinates + atom types) and Phase 5 (+ charges + bonds)
+# checkpoints. evaluate_joint.py reads the checkpoint's loss_terms and samples
+# exactly the fields it trained; Phase 5 reports go to outputs/phase5/ and add
+# the charge/bond diagnostics, three stability tables and the bond checks.
 
 set -euo pipefail
 
@@ -20,13 +25,24 @@ cd "$PROJECT_DIR"
 module load GPU/PyTorch/2.9.1-CUDA-12.9.1-eb
 source .venv/bin/activate
 
-mkdir -p logs outputs/phase4
 DATA_DIR="$PROJECT_DIR/data/qm9/smol"
 JOINT="${1:-checkpoints/joint/coord_atom_B32_3M/best.pt}"
 COORD="${2:-checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt}"
 NAME=$(basename "$(dirname "$JOINT")")
 
+# Phase from the checkpoint itself, not from its directory name.
+OBJECTIVE=$(PYTHONPATH=src:src/data:src/data/batching python -c "
+from training.trainer import read_checkpoint
+print(read_checkpoint('$JOINT').get('objective'))")
+case "$OBJECTIVE" in
+    joint_coordinate_atom_charge_bond) PHASE_DIR=outputs/phase5 ;;
+    joint_coordinate_atom) PHASE_DIR=outputs/phase4 ;;
+    *) echo "ERROR: $JOINT has objective '$OBJECTIVE', not a joint checkpoint"; exit 1 ;;
+esac
+mkdir -p logs "$PHASE_DIR"
+
 echo "Hostname: $(hostname)  Date: $(date)"
+echo "Checkpoint $JOINT: objective $OBJECTIVE -> $PHASE_DIR"
 nvidia-smi
 
 python -u scripts/evaluate_joint.py "$JOINT" \
@@ -36,7 +52,7 @@ python -u scripts/evaluate_joint.py "$JOINT" \
     --num-samples 2000 \
     --steps 100 \
     --batch-size 500 \
-    --output "outputs/phase4/${NAME}_eval.json" \
-    --save-samples "outputs/phase4/${NAME}_samples.pt"
+    --output "$PHASE_DIR/${NAME}_eval.json" \
+    --save-samples "$PHASE_DIR/${NAME}_samples.pt"
 
 echo "Done: $(date)"
