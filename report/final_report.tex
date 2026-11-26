@@ -22,9 +22,9 @@
 
 \pagestyle{fancy}
 \fancyhf{}
-\lhead{II2202, Autumn 2026, Period 1}
+\lhead{II2202, Fall 2026, Period 2}
 \chead{Final report (first draft)}
-\rhead{22 November 2026}
+\rhead{26 November 2026}
 \cfoot{\thepage\ (\pageref{LastPage})}
 \renewcommand{\headrulewidth}{0pt}
 
@@ -33,7 +33,7 @@
 
 \begin{document}
 
-{\LARGE\bfseries Gumbel-Softmax versus Fisher--Rao Flow Matching for Joint 3D Molecule Generation: A Controlled Comparison on QM9\par}
+{\LARGE\bfseries Gumbel-Softmax versus Fisher--Rao Flow Matching for Joint 3D Geometric Graph Generation: A Controlled Comparison on QM9 Molecules\par}
 \vspace{0.8em}
 
 {\Large\bfseries Authors}\par\vspace{0.3em}
@@ -43,7 +43,13 @@ Matteo Mugnai $\langle$mugnai@kth.se$\rangle$
 \vspace{0.8em}
 {\Large\bfseries Abstract}\par\vspace{0.3em}
 \noindent
-Flow matching trains continuous generative models by regressing a vector field along a prescribed probability path. Many scientific objects, among them 3D molecules, mix continuous variables (atom coordinates) with categorical ones (atom types, charges, bonds), and a flow over the categorical part needs a continuous representation of discrete states. Two such representations have been proposed: a Gumbel-Softmax relaxation of the categorical variable, and a Fisher--Rao geometry on the probability simplex, in which paths are geodesics on a sphere. They have been evaluated in different settings, with different networks and training protocols (the Gumbel-Softmax path only on biological sequences), so it is not known how the choice of path itself changes the result for molecules. We ask how this choice affects the chemical validity, geometric quality and cost of molecules generated jointly in 3D, when the coordinate flow, the equivariant network (EGNN), the data (QM9) and the training budget are held identical. We implemented a shared pipeline (QM9 preprocessing, a 1.06M-parameter EGNN, a linear coordinate flow, an Euler sampler, and an evaluation suite) and completed its first stage: a coordinate-only flow trained on 96,663 QM9 molecules generates point clouds that are finite and centred, with 98.6\% free of overlapping or isolated atoms, pair-distance Wasserstein distance of 0.039~\AA{} to QM9, and an integration that is stable from 25 to 100 Euler steps. The main weakness is bond-length precision: the model places the C--H bond peak correctly but blurs it by about $\pm0.05$~\AA. This establishes that the shared geometric part of the comparison is sound; any difference seen later can therefore be attributed to the categorical path. The comparison between the two categorical paths itself is not yet run at the time of this draft, and its result sections are marked as pending.
+Flow matching has emerged as a powerful framework for continuous-time generative modelling, but
+extending it to structured three-dimensional data, which inherently combines continuous geometric
+coordinates with discrete categorical labels, remains a theoretical and practical challenge. Two such representations have been proposed: a Gumbel-Softmax relaxation of the categorical variable, and a Fisher--Rao geometry on the probability simplex, in which paths are geodesics on a sphere. They have been evaluated in different settings, with different networks and training protocols, so their comparative behaviour
+under a shared experimental setting is not well characterised. This study will empirically compare
+these two flow-matching families when the coordinate flow, the equivariant network (EGNN), the data (QM9) and the training budget are held identical. We implemented a shared pipeline (QM9 preprocessing, a 1.06M-parameter EGNN, a linear coordinate flow, an Euler sampler, and an evaluation suite).
+
+\pending{Here we will describe the results. The comparison between the two categorical paths itself is not yet run at the time of this draft, and its result sections are marked as pending.}
 
 \newpage
 
@@ -52,30 +58,47 @@ Flow matching trains continuous generative models by regressing a vector field a
 %==============================================================
 
 \subsection{Background and Rationale}
+Deep generative models learn the distribution underlying observed data and generate new samples consistent with it, with applications in image, audio, language and scientific data generation.\cite{bondtaylor} Among the different families of generative models, continuous-time generative approaches formulate the transformation from a simple prior distribution to a target data distribution as a continuous dynamical process.\cite{chen_node,song_sde}
 
-Flow matching is a framework for training continuous-time generative models: a network regresses a vector field that transports a simple prior distribution onto the data distribution along a prescribed probability path, and samples are produced by integrating the learned field with an ODE solver \cite{lipman2023flow,tong2024improving}. It avoids simulating the flow during training, and has been extended with optimal-transport couplings that shorten the trajectories \cite{tong2024improving}. Flow matching has been applied to 3D molecule generation, where equivariant networks are used so that the model respects rotations and translations \cite{satorras2021egnn,irwin2024semlaflow}.
+\textbf{Flow Matching} has emerged as a general framework for this class of models. It trains continuous normalizing flows without simulating them, by regressing a network onto target vector fields defined along prescribed probability paths, and samples are produced by integrating the learned field with an ODE solver \cite{lipman2023flow}.  It avoids simulating the flow during training, and has been extended with optimal-transport couplings that shorten the trajectories \cite{tong2024improving}
 
-A molecule is, however, not purely continuous. It consists of atom coordinates in $\mathbb{R}^3$ together with discrete labels: the element of each atom, its formal charge and the bond order between atom pairs. The standard formulation does not apply directly to these labels, because they cannot be moved along a continuous path without changing the generative process or introducing a continuous representation \cite{vignac2023digress,eijkelboom2024vfm}. This matters in practice, because chemical validity depends on the labels agreeing with each other and with the geometry: a single wrong bond order can violate valence rules and make the whole molecule invalid. Early 3D molecule generators therefore handled atom types by diffusing their encodings as continuous variables jointly with the positions \cite{hoogeboom2022edm}, and later flow-based generators use dedicated mechanisms for the categorical part \cite{dunn2024flowmol,dunn2024exploring}.
+%Flow matching is defined by a conditional probability path $p_t(x\mid x_1)$ from a prior at $t=0$ to a data point $x_1$ at $t=1$, its conditional velocity $u_t(x\mid x_1)$, and a network trained to match the marginal velocity $v_t(x)=\mathbb{E}[u_t(x\mid x_1)\mid x_t=x]$ \cite{lipman2023flow}. For the linear path $x_t=(1-t)z+tx_1$ the conditional target is simply $x_1-z$.. 
+
+While these developments provide a general framework for continuous generative modelling, applying such methods to structured data introduces additional challenges. Many real-world datasets are naturally represented as graphs-structured data, composed by entities and their relationships, such as social networks, biological systems, physical systems.\cite{wu_gnn,bronstein} Such data cannot always be described adequately as independent points in a conventional Euclidean space, since their meaning depends on both the individual components and the relationships between them. This mismatches the continuous state spaces of flow-based models with the structured, potentially discrete nature of graph data.\cite{zhu_graphgen,vignac2023digress}
+
+The challenge becomes more pronounced when structured data contain both geometric and categorical information. Continuous quantities can naturally be associated with continuous generative dynamics, whereas discrete structural information requires a suitable representation within the generative process. Consequently, generating structured three-dimensional data raises questions not only about the quality of the generated samples, but also about how different modelling choices affect their structural and geometric properties.
+
+These characteristics make graph generation an interesting setting in which to investigate the applicability and limitations of modern continuous generative modelling frameworks. They motivate the study of alternative flow-matching formulations for structured three-dimensional generation. Understanding how different formulations behave under a common generation task can provide insight into the relationship between the underlying generative representation and the structural and geometric quality of the generated data.
+
+
 
 \subsection{Theory and Related Work}
 
-Flow matching is defined by a conditional probability path $p_t(x\mid x_1)$ from a prior at $t=0$ to a data point $x_1$ at $t=1$, its conditional velocity $u_t(x\mid x_1)$, and a network trained to match the marginal velocity $v_t(x)=\mathbb{E}[u_t(x\mid x_1)\mid x_t=x]$ \cite{lipman2023flow}. For the linear path $x_t=(1-t)z+tx_1$ the conditional target is simply $x_1-z$.
+Extending Flow Matching to structured data containing discrete variables requires addressing the incompatibility between categorical state spaces and the continuous dynamics underlying standard Flow Matching formulations. Two relevant directions address this challenge by representing categorical variables through continuous probability distributions, either by defining flows directly on the probability simplex or by relaxing categorical variables into differentiable continuous representations.
 
-Three families of approaches have been proposed for discrete variables. The first works directly on the discrete state space, with continuous-time Markov chains that jump between categories rather than ODE trajectories. Discrete Flow Matching scales this to language and code generation \cite{gat2024dfm}, and Multiflow couples it with continuous flows for protein sequence and structure co-design \cite{campbell2024generative}. The second family keeps the dynamics continuous but moves them to the space of categorical distributions, i.e.\ the probability simplex. Dirichlet Flow Matching defines paths through mixtures of Dirichlet distributions and was demonstrated on DNA sequence design \cite{stark2024dirichlet}; Categorical Flow Matching and Fisher Flow Matching instead equip the simplex with the Fisher--Rao metric \cite{cheng2024categorical,davis2024fisher}. Under this metric, mapping each distribution $p$ to $\sqrt{p}$ places the simplex on the positive part of a sphere, geodesics are great-circle arcs, and the resulting flow is computed in closed form. Davis et al.\ report that Fisher Flow Matching improves over earlier discrete diffusion and flow models on synthetic data and on DNA promoter and enhancer design, and also include a de novo molecule experiment on QM9 in which it performs comparably to a flow on the simplex with a softmax parametrisation \cite{davis2024fisher}. The third family relaxes the categorical variable with the Gumbel-Softmax \cite{jang2017gumbel,maddison2017concrete}, so that the label becomes a point of the simplex that depends smoothly on a temperature. Gumbel-Softmax Flow Matching builds a flow on top of this relaxation, aimed at scaling to higher-dimensional simplices, and reports state-of-the-art results on DNA promoter design, protein sequence generation and peptide design \cite{tang2025gumbel}.  
+%One direction formulates generation directly in discrete state spaces, using stochastic transitions between categorical states rather than continuous ODE trajectories.\cite{campbell2024generative,gat2024dfm} These approaches provide a principled treatment of discrete variables without requiring them to be represented as continuous coordinates. However, they consequently rely on different generative dynamics and sampling procedures from those used in conventional continuous Flow Matching, introducing a distinct modelling and computational framework.
 
-The crucial insight that these methods highlight is that discrete molecular attributes do not necessarily have to be treated exclusively as discrete states during the generative process. Instead, they may be embedded or relaxed into a continuous representation, allowing the machinery of continuous flow matching to be applied. The proposed project investigates this idea in the context of 3D molecular generation, with particular attention to whether continuous treatments of discrete molecular variables can be integrated into an existing 3D molecular flow model.
+One approach defines continuous dynamics directly over the space of categorical distributions, i.e., the probability simplex. Fisher Flow Matching equips the simplex with the Fisher--Rao metric.\cite{davis2024fisher} Under this metric, mapping each distribution $p$ to $\sqrt{p}$ places the simplex on the positive part of a sphere, where geodesics correspond to great-circle arcs, allowing the resulting flow to be computed in closed form. By representing categorical variables through probability distributions rather than discrete states themselves, this formulation enables continuous dynamics while retaining a representation of categorical uncertainty. Davis et al.\ report that Fisher Flow Matching improves over earlier discrete diffusion and flow models on synthetic data and on DNA promoter and enhancer design, and also evaluate de novo molecule generation on QM9, where it performs comparably to a flow on the simplex with a softmax parametrisation.\cite{davis2024fisher} These results demonstrate the applicability of probability-space flows to different generative tasks, including molecular generation, while highlighting the relevance of the underlying geometric formulation.
 
-Two observations from this literature motivate the question. First, controlled comparisons exist for molecules, but not for these paths: Dunn and Koes trained variants of one molecular flow model with the same architecture, data and training procedure, differing only in the discrete flow method for atom types, charges and bonds, and found that the methods behave differently \cite{dunn2024exploring}. That study did not include a Gumbel-Softmax path. Second, the two paths we study have been validated in different settings: Fisher Flow Matching on sequences and on QM9 against a simplex-softmax baseline \cite{davis2024fisher}, and Gumbel-Softmax Flow Matching only on biological sequences, each with its own network, schedule and evaluation \cite{davis2024fisher,tang2025gumbel}. To our knowledge, based on a literature search at the time of writing, no study places the Gumbel-Softmax path and the Fisher--Rao path in one pipeline for generating geometric objects, so how much the path itself matters for chemical validity is unknown. The setting is demanding in a way that sequences are not: the discrete variables are coupled to continuous coordinates through an equivariant network, and a discrete error has a checkable consequence in valence validity. The research gap is therefore a controlled comparison of these two continuous-simplex paths on a joint continuous--discrete task. Our design is also informed by the observation that, in the available description of the Gumbel path, the training interpolant and the field used at inference are defined differently (Section~\ref{sec:paths}), which makes the choice of path a substantive modelling decision and not just an implementation detail.
+A second approach relies on continuous relaxations of categorical variables. The Gumbel--Softmax estimator provides a differentiable approximation to categorical sampling, representing categorical outcomes through continuous probability vectors whose distribution is controlled by a temperature parameter.\cite{jang2017gumbel,maddison2017concrete} This allows categorical variables to be integrated into continuous optimisation frameworks and architectures. Gumbel--Softmax Flow Matching builds a generative flow on top of this relaxation, with the aim of scaling to higher-dimensional simplices, and reports results on DNA promoter design, protein sequence generation and peptide design.\cite{tang2025gumbel} However, the continuous representations used during training are approximations of the categorical states ultimately required for generation, making the relationship between the learned continuous dynamics and the resulting discrete samples an important modelling consideration.
+
+Although both approaches enable continuous generative dynamics over categorical variables, they rely on different representations and assumptions, which may influence the training objective, the trajectories followed during generation, sampling behaviour and computational requirements. Comparing their reported performance across existing studies is challenging because experiments typically differ in architectures, datasets, training configurations and evaluation protocols. Consequently, observed differences cannot necessarily be attributed exclusively to the underlying generative formulation.
+
+This motivates a comparative investigation of Fisher--Rao Flow Matching and Gumbel--Softmax Flow Matching within a common experimental setting. By controlling the generation task and experimental configuration, the study aims to investigate how the choice of continuous representation and generative path influences the behaviour and computational cost of categorical generation.
+
+Based on a literature search at the time of writing, no study places the Gumbel-Softmax path and the Fisher--Rao path in one pipeline for generating geometric objects, so how much the path itself matters for graph validity is unknown. The setting is demanding in a way that sequences are not: the discrete variables are coupled to continuous coordinates through an equivariant network, and a discrete error has a checkable consequence in validity. The research gap is therefore a controlled comparison of these two continuous-simplex paths on a joint continuous--discrete task. 
 
 \subsection{Research Problem, Aim, and Research Question}
 
-\textbf{Problem.} The categorical part of a molecule can be generated by flow matching on the probability simplex using different probability paths, and it is unclear whether the path matters when everything else is fixed.
+\textbf{Problem.} The discrete variables of geometric graphs can be modelled through flow matching on the probability simplex using different categorical probability paths. However, it remains unclear to what extent the choice of probability path affects generation outcomes when the other components of the model and the experimental setup are kept fixed. In particular, the practical differences between Gumbel-Softmax and Fisher--Rao paths in terms of generated graph validity, geometric quality and computational requirements remain to be investigated through a controlled comparison.
 
-\textbf{Aim.} To determine how the choice of categorical probability path affects the generated molecules, under a protocol that varies only this choice.
+\textbf{Aim.} To investigate how the choice of categorical probability path affects geometric graph generation by comparing Gumbel-Softmax and Fisher--Rao flow-matching formulations under a controlled experimental protocol in which the categorical probability path is the primary variable.
 
-\textbf{Research question.} \emph{When the discrete variables of a 3D molecule are generated by flow matching on the probability simplex, how does the choice between a Gumbel-Softmax path and a Fisher--Rao path affect the chemical validity and geometric quality of the generated molecules and the computational cost of producing them, when the coordinate flow, the equivariant network, the data and the training budget are identical?}
+\textbf{Research question.} \emph{How does the choice between Gumbel-Softmax and Fisher--Rao probability paths for modelling discrete variables in geometric graph generation affect the validity and geometric quality of the generated graphs, as well as the computational cost of training and sampling, when the remaining components of the generative model and the experimental setup are kept fixed?}
 
-\textbf{Scope relative to the research plan.} The plan stated one question with three sub-questions and a wider set of formulations. Following the feedback on the plan, we reduced the study to this single question. We dropped the explicitly discrete state-space family, as the plan already did, and the sub-questions are now the three outcome groups in the question: validity, geometry and cost (defined in Section~\ref{sec:metrics}). We make no hypothesis about which path is better, because the literature above gives no direct basis for one.
+\subsection{Initial Project Guidance}
+
+The project is initially being carried out with guidance from Astrazeneca researcher Riccardo Tedoldi and Prof. Hossein Azizpour. Their involvement provides insightful scientific direction for the problem formulation and the selection of suitable modelling strategies, while the research and implementation will be conducted as part of the course project.
 
 %==============================================================
 \section{Research Method}
@@ -83,17 +106,25 @@ Two observations from this literature motivate the question. First, controlled c
 
 \subsection{Research Design and Methodological Rationale}
 
-The study is a quantitative, controlled, empirical comparison. Two models are built that share everything except the categorical probability path: the same data, preprocessing and splits, the same EGNN backbone, the same coordinate flow, the same optimiser and training budget, the same sampler and the same evaluation code. The path is then the only independent variable, and differences in the outcomes can be attributed to it.
+To answer the research question regarding how two different flow-matching formulations compare when generating structured three-dimensional data, a quantitative, controlled, and empirical research design will be employed. This involves implementing the two selected flow-matching approaches, each differing in their theoretical handling of categorical and continuous variables, within a unified generative modelling framework. 
 
-\textbf{Why empirical.} A purely theoretical comparison of the paths cannot say how they behave once coupled to coordinates through a learned network, and validity is a property of sampled molecules. \textbf{Why one dataset and one architecture.} A design with several datasets and architectures would give wider generality, but with a fixed project deadline and limited GPU time it would force a smaller budget per configuration and add factors that are not under control. We chose depth of control over breadth: QM9 is small, standard, and uses only five elements, so that failures can be traced to the path; the EGNN is compact and fully equivariant, so that its behaviour can be verified. The cost is generalisability, which we discuss in Section~\ref{sec:limits}. \textbf{Changes from the plan.} The plan proposed evaluating several formulations and several metrics; the final design narrows to two paths, and adds a staged build order (below) so that the shared geometric part is validated before the categorical comparison.
+Two models are built that share everything except the categorical probability path: the same data, preprocessing and splits, the same EGNN backbone, the same coordinate flow, the same optimiser and training budget, the same sampler and the same evaluation code. The path is then the only independent variable, and differences in the outcomes can be attributed to it.
+
+\textbf{Why empirical.} A purely theoretical comparison of the paths cannot say how they behave once coupled to coordinates through a learned network. 
+
+\textbf{Why one dataset and one architecture.} A design with several datasets and architectures would give wider generality, but with a fixed project deadline and limited GPU time it would force a smaller budget per configuration and add factors that are not under control. The cost is generalisability, which we discuss in Section~\ref{sec:limits}. 
 
 \subsection{Data, Materials, and Other Sources}
 
-\textbf{Data.} We use QM9 \cite{ramakrishnan2014qm9}, 134k small organic molecules with at most nine heavy atoms and DFT-optimised geometries, with explicit hydrogens. The splits are the files provided with SemlaFlow \cite{irwin2024semlaflow}: 96,663 training, 19,835 validation and 12,930 test molecules. The maximum size is 29 atoms. The elements are H, C, N, O, F; formal charges are $\{-1,0,+1\}$; bond classes are no bond, single, double, triple, aromatic. The coordinate unit is assumed to be \AA.
+While the research question addresses the generation of generic three-dimensional structures, 3D molecules will be used as the concrete application domain for collecting empirical evidence. 
+
+\textbf{Data.} We use QM9 \cite{ramakrishnan2014qm9}, 134k small organic molecules which provide a rich combination of continuous geometric coordinates and discrete categorical attributes (atom types and bond types). The splits are the files provided with SemlaFlow \cite{irwin2024semlaflow}: 96,663 training, 19,835 validation and 12,930 test molecules. The maximum size is 29 atoms. The elements are H, C, N, O, F; formal charges are $\{-1,0,+1\}$; bond classes are no bond, single, double, triple, aromatic. The coordinate unit is assumed to be \AA.
 
 \textbf{Preprocessing (fixed, training-derived).} Coordinates are divided by one fixed scale ($1.7233$, the value used by SemlaFlow), centred on the arithmetic mean over real atoms, and, in training only, rotated by a random rotation sampled uniformly over $SO(3)$. Validation and test data are deterministic. Batches are padded and masked, with atom and pair masks that exclude padding from every loss and metric.
 
-\textbf{Software and hardware.} PyTorch, RDKit \cite{rdkit} for molecule reconstruction, and the EGNN adapted from SemlaFlow \cite{irwin2024semlaflow}. Training ran on one GPU on an academic cluster (NAISS); evaluation of the coordinate stage ran on a laptop CPU. No human participants or personal data are involved.
+\textbf{Software and hardware.} PyTorch, RDKit \cite{rdkit} for molecule reconstruction, and the EGNN adapted from SemlaFlow \cite{irwin2024semlaflow}. Training ran on one GPU on an academic cluster (NAISS); evaluation of the coordinate stage ran on a laptop CPU.
+
+No human participants or personally identifiable data are involved, and the project therefore does not require participant recruitment or collection of personal data.
 
 \subsection{Work Procedure and Data Collection}
 
@@ -103,8 +134,8 @@ The pipeline is built in six stages, each verified before the next starts, so th
 \item \textbf{EGNN backbone} (complete). A 4-layer EGNN with hidden width 128, SiLU, pre-LayerNorm, residual node and edge updates, mean aggregation over valid pairs and count conditioning; 1.06M parameters. Each layer computes messages from two node states, the squared distance and an edge state, and updates coordinates by a scalar times the relative vector, so the coordinate output is equivariant and the node outputs are invariant \cite{satorras2021egnn}. Time and the atom count are embedded and added to the node states. The network predicts the coordinate velocity directly (not clean coordinates).
 \item \textbf{Coordinate flow} (complete). For clean centred coordinates $x$ and noise $z\sim\mathcal{N}(0,\sigma^2 I)$ centred over real atoms, with $\sigma=1$ in normalised units: $x_t=(1-t)z+tx$, target velocity $x-z$, and a masked squared-error loss; $t\sim U(0,1)$ per molecule.
 \item \textbf{Categorical flow, atom types} (in progress; the module is still a stub). The two paths are described in Section~\ref{sec:paths}. Each is first checked on synthetic categorical distributions (analytic against finite-difference velocity, simplex constraint, endpoint law) before QM9 is used.
-\item \textbf{Joint coordinates and atom types} with the same EGNN. Clean coordinates or labels are never given to the model.
-\item \textbf{Charges and bonds}, with one variable per unordered atom pair, sampled and integrated on the upper triangle and mirrored, so that bond predictions are exactly symmetric.
+\item \textbf{Joint coordinates and atom types} (in progress) with the same EGNN. Clean coordinates or labels are never given to the model.
+\item \textbf{Charges and bonds} (not yet implemented), with one variable per unordered atom pair, sampled and integrated on the upper triangle and mirrored, so that bond predictions are exactly symmetric.
 \item \textbf{Decoding and evaluation} (not yet implemented). A standalone RDKit decoder, described in Section~\ref{sec:metrics}.
 \end{enumerate}
 
@@ -117,9 +148,26 @@ The pipeline is built in six stages, each verified before the next starts, so th
 
 Each categorical variable is a point $x_t$ on the probability simplex $\Delta^{K-1}$, with $K=5$ for atoms, $3$ for charges and $5$ for bonds. The network outputs logits over the clean class $k$, and the marginal velocity is formed from the predicted probabilities as the expectation of the conditional velocities.
 
-\textbf{Fisher--Rao path.} [todo]
+\textbf{Fisher--Rao path.} The Fisher--Rao path defines a way to move between two points on the probability simplex while respecting its geometry \cite{davis2024fisher}. Instead of following a straight line, it moves along a curved path, corresponding to a geodesic. This is achieved by transforming probabilities through their square roots, mapping the simplex onto the positive part of the unit sphere. Given a starting point $x_0$ and a target $x_1$, the path is defined as
+\begin{equation*}
+    x_t =
+    \frac{\sin((1-t)\alpha)x_0+\sin(t\alpha)x_1}
+    {\sin\alpha},
+    \qquad
+    \alpha=\arccos\langle x_0,x_1\rangle,
+\end{equation*}
+where $x_0$ and $x_1$ are expressed in the square-root space. This path gradually moves from the initial point towards the target category, represented by a smoothed one-hot vector $\xi_\epsilon(e_k)=(1-\epsilon)e_k+(\epsilon/K)\mathbf{1}$. During training, the model learns to predict the direction of this movement. At inference, its predicted probabilities define the target towards which the current state is progressively moved. 
 
-\textbf{Gumbel-Softmax path.} [todo]
+\textbf{Gumbel--Softmax path.} The Gumbel--Softmax path generates categorical variables by gradually changing the temperature of a probability distribution \cite{jang2017gumbel,maddison2017concrete,tang2025gumbel}. Given a target category $e_k$ and Gumbel noise $g$, an intermediate state is generated as
+\begin{equation*}
+    x_t = \mathrm{softmax}\left(
+    \frac{e_k+g/\beta}{\tau(t)}
+    \right),
+    \qquad
+    \tau(t)=\tau_{\max}e^{-\lambda t},
+\end{equation*}
+where $g_i=-\log(-\log U_i)$, with $U_i\sim\mathrm{Uniform}(0,1)$, and $\tau(t)$ controls the sharpness of the distribution. At high temperatures, the distribution is relatively smooth, allowing different categories to have non-negligible probabilities. As the temperature decreases, the distribution becomes increasingly concentrated towards a single category. During training, the model learns to predict the clean category from intermediate states along this path. At inference, the predicted probabilities are used to define the movement of the categorical variable towards more concentrated distributions.
+
 
 \subsection{Data Analysis and Quality Assurance}
 \label{sec:metrics}
@@ -135,19 +183,21 @@ Each categorical variable is a point $x_t$ on the probability simplex $\Delta^{K
 
 \textbf{Coordinate-stage metrics.} Finite coordinates; centroid within $10^{-3}$~\AA\ of the origin; no pair of atoms closer than 0.7~\AA\ (overlap); every atom with a neighbour within 2.0~\AA\ (no isolated atom). These four thresholds were fixed before the evaluation run. A molecule passes only if it passes all four. We also report $W_1$ and total variation (TV, over 0.05~\AA\ bins) of the pairwise and nearest-neighbour (NN) distance distributions, and the radius-of-gyration (Rg) error per atom count. Two baselines frame the numbers: the Gaussian prior (what ``learned nothing'' looks like) and held-out validation molecules (the best any model can score). Evaluation used 500 samples and 5,000 randomly chosen training molecules as the reference.
 
-\textbf{Controls and reliability.} All random streams (initialisation, data order, rotation augmentation, time and noise, sampling) have named seeds recorded in the checkpoint, with train and validation hashes. The two paths will share seeds and sampling noise. For the final comparison each model is planned to be trained with $N=3$ seeds, reporting mean and standard deviation; with three seeds this describes variability but does not support significance tests, so differences will be described as supported only when they exceed the seed-to-seed spread. The repository contains a smoke test of the network on QM9 batches (shapes, masks, finiteness). \pending{Tests for equivariance, permutation, padding, sampler reproducibility and metrics on known geometries still have to be added to the repository.}
+\textbf{Controls and reliability.} All random streams (initialisation, data order, rotation augmentation, time and noise, sampling) have named seeds recorded in the checkpoint, with train and validation hashes. The two paths will share seeds and sampling noise. 
 
 \subsection{Use of AI Tools}
 
-We used the AI coding assistant Claude Code (Anthropic) for implementation work under our direction: scaffolding and refactoring of the training, sampling and evaluation code, writing of automated checks, and drafting of the project's technical documents and of this report. It did not choose the research question, the experimental design or the interpretation, and it was not used to find or summarise literature that we then cited without reading. We verify its output as follows: (i) every code change is read before it is accepted and run against the checks above; (ii) implemented formulas are compared with the equations in the source papers, and the categorical paths will additionally be compared with finite differences on toy distributions once implemented; (iii) every number in the report is checked against the evaluation output files; and (iv) bibliographic details are checked against publisher or arXiv pages. Where the assistant and the source papers disagree, the papers are followed. The prompt log is in Appendix~A. \pending{authors: list any other tool used (e.g.\ ChatGPT, Copilot) and confirm that the verification steps above were actually followed, in particular (iii) and (iv)}
+We used the AI coding assistant Claude Code (Anthropic) for implementation work under our direction: scaffolding and refactoring of the training, sampling and evaluation code, writing of automated checks, and drafting of the project's technical documents and of this report. It did not choose the research question, the experimental design or the interpretation, and it was not used to find or summarise literature that we then cited without reading. We verify its output as follows: (i) every code change is read before it is accepted and run against the checks above; (ii) implemented formulas are compared with the equations in the source papers, and the categorical paths will additionally be compared with finite differences on toy distributions once implemented; (iii) every number in the report is checked against the evaluation output files; and (iv) bibliographic details are checked against publisher or arXiv pages. Where the assistant and the source papers disagree, the papers are followed. The prompt log is in Appendix~A. 
 
 %==============================================================
 \section{Results}
 %==============================================================
 
-\subsection{Coordinate stage (completed)}
+\subsection{Coordinate stage \pending{to be erased? keep or use only 3.2 in final draft}}
 
-Table~\ref{tab:coord} gives the evaluation of the selected checkpoint (batch 32, 3M molecules seen, validation loss 1.075). All samples were finite and centred at every step count, and the largest coordinate magnitude was 5.25~\AA, the same as for validation molecules.
+Table~\ref{tab:coord} reports the evaluation of the selected checkpoint
+(batch size 32, approximately 3M molecules seen during training, validation
+loss 1.075).Evaluation was performed on 500 generated samples, using held-out validation molecules as the geometric reference and 5,000 randomly selected training molecules for novelty comparisons. All generated samples remained finite, and coordinates were centred during sampling. The maximum absolute coordinate was 5.25~\AA, matching the maximum observed in the validation set.
 
 \begin{table}[h]
 \centering\small
@@ -162,15 +212,55 @@ Model, 50 steps & 0.988 & 0.4\% & 0.8\% & 0.056 & 0.393 \\
 Model, 100 steps & 0.986 & 0.6\% & 0.8\% & 0.039 & 0.359 \\
 \bottomrule
 \end{tabular}
-\caption{Coordinate-only model, 500 samples, seed 0. Overlap and isolated atom are the fraction of molecules with at least one such atom. NN $W_1$ at 100 steps is 0.031~\AA.}
+\caption{Coordinate-stage evaluation on 500 samples generated with seed 0.
+Checks passed denotes the fraction of molecules satisfying all four
+coordinate-stage checks: finite coordinates, centroid within
+$10^{-3}$~\AA\ of the origin, no interatomic distance below 0.7~\AA,
+and no atom without a neighbour within 2.0~\AA. Overlap and isolated
+atom percentages denote the fraction of molecules violating the
+corresponding check. Pair $W_1$ compares pairwise-distance distributions,
+while NN TV measures the total variation between nearest-neighbour
+distance histograms using 0.05~\AA\ bins. The nearest-neighbour
+distance $W_1$ for the 100-step model is 0.031~\AA.}
 \label{tab:coord}
 \end{table}
 
-\textbf{Geometry.} The mean Rg of generated molecules is 2.363~\AA\ at 100 steps against 2.392~\AA\ for QM9. The Rg error per atom count is below 0.08~\AA\ for every count with at least 20 generated molecules (14--21 atoms, 420 of 500 samples); larger gaps occur only for counts with 12 or fewer samples (one molecule at 26 atoms), where the means are too uncertain to interpret. NN-distance quantiles agree with QM9 (median 1.095 vs.\ 1.094~\AA; 95\% quantile 1.381 vs.\ 1.394~\AA).
+\textbf{Geometry.}
+At 100 integration steps, mean $R_g$ of generated
+molecules is 2.363~\AA, compared with 2.392~\AA\ in QM9. The error in
+mean $R_g$ is below 0.08~\AA\ for every atom count with at least 20
+generated samples, covering 420 of the 500 molecules (14--21 atoms).
+Larger discrepancies occur only for atom counts represented by 12 or fewer
+samples, including a single molecule with 26 atoms, for which the estimated
+means are too uncertain to draw reliable conclusions. Nearest-neighbour
+distance quantiles also agree closely with QM9: the median is 1.095~\AA
+versus 1.094~\AA, and the 95th percentile is 1.381~\AA\ versus
+1.394~\AA.
 
-\textbf{Integration stability.} With identical initial noise, the RMSD to the 100-step result is 0.121~\AA\ (25 steps) and 0.047~\AA\ (50 steps), with no non-finite steps. NN TV still decreases from 25 to 100 steps, so the integration has not fully converged at 100 steps.
+\textbf{Integration resolution.}
+Using identical initial noise, the RMSD of the generated coordinates
+relative to the 100-step solution is 0.121~\AA\ for 25 steps and
+0.047~\AA\ for 50 steps. No non-finite values were observed at any
+integration resolution. However, NN TV continues to decrease between
+25 and 100 steps, suggesting that the generated distribution remains
+sensitive to integration resolution and that convergence has not yet
+been established.
 
-\textbf{Bond-length sharpness.} The metric furthest from the validation baseline is the NN-distance TV (0.359 against 0.011). QM9 geometries are DFT-optimised, so 67.3\% of NN distances fall in the single 1.05--1.10~\AA\ bin (the C--H bond). The model puts 32.5\% in that bin and spreads the rest over adjacent bins (Table~\ref{tab:bins}). With wider bins the TV falls to 0.286 (0.1~\AA) and 0.089 (0.2~\AA), and $W_1$ on the same distribution is only 0.031~\AA: the gap is bond-length precision, not wrong structure.
+\textbf{Nearest-neighbour distance distribution.}
+The largest discrepancy relative to the validation reference is observed
+in NN TV (0.359 at 100 steps, compared with 0.011 for the validation
+reference). QM9 molecules are DFT-optimised, resulting in a concentrated
+nearest-neighbour distance distribution, with 67.3\% of atoms falling
+within the 1.05--1.10~\AA\ bin, corresponding predominantly to C--H
+bond lengths. The model places 32.5\% of atoms in this bin, distributing
+a larger fraction across neighbouring bins, as shown in
+Table~\ref{tab:bins}. Increasing the histogram bin width reduces NN TV
+to 0.286 for 0.1~\AA\ bins and 0.089 for 0.2~\AA\ bins. The
+nearest-neighbour distance $W_1$ is nevertheless 0.031~\AA. Together,
+these results suggest that the discrepancy is largely associated with
+differences in the concentration and spread of nearest-neighbour distances
+at fine histogram resolution, rather than a large shift in the underlying
+distance distribution.
 
 \begin{table}[h]
 \centering\small
@@ -186,11 +276,21 @@ Model, 100 steps & 0.017 & 0.052 & 0.124 & \textbf{0.325} & 0.207 & 0.072 \\
 \label{tab:bins}
 \end{table}
 
-\textbf{Effect of training length.} A short run on 4,096 molecules (validation loss 1.292) learned overall size but not local structure: 2.5\% of molecules passed the checks, 13.6\% of atoms lay closer than 0.7~\AA\ to a neighbour, and NN $W_1$ was 0.373~\AA, versus 98.6\%, 0.09\% and 0.031~\AA\ for the full-data run. The fall in validation loss from 1.29 to 1.08 therefore corresponds to a visible change in the samples.
+\textbf{Effect of training length.} A shorter training run using 4,096 molecules (validation loss 1.292)
+learned the overall molecular size but did not adequately reproduce local
+structure. Only 2.5\% of generated molecules passed all four
+coordinate-stage checks, 13.6\% of atoms were closer than 0.7~\AA\ to a neighbour, and the nearest-neighbour distance $W_1$ was
+0.373~\AA. In comparison, the full-data run achieved 98.6\% of
+molecules passing the checks, reduced the fraction of atoms below
+0.7~\AA\ to 0.09\%, and achieved an NN-distance $W_1$ of
+0.031~\AA. These improvements across validity and geometric quality
+metrics indicate that the longer training run learned substantially more
+accurate molecular geometry, consistent with the reduction in validation
+loss from 1.29 to 1.08.
 
 \subsection{Gumbel-Softmax versus Fisher--Rao (pending)}
 
-\pending{Not available in this draft. The categorical flow, decoder and molecular evaluation are being implemented; the planned runs are due before 10 December.} Table~\ref{tab:main} shows the structure of the comparison that will be filled in; no value in it exists yet and none should be read from it.
+\pending{Not available in this draft. The categorical flow, decoder and molecular evaluation are being implemented} Table~\ref{tab:main} 
 
 \begin{table}[h]
 \centering\small
@@ -224,66 +324,46 @@ Sampling time per molecule; steps & -- & -- \\
 \subsection{Validity, Limitations, and Generalizability}
 \label{sec:limits}
 
-\textbf{Internal validity.} Holding data, network, coordinate flow, optimiser and budget fixed isolates the path, but each path has its own hyperparameters (the temperature schedule $\tau_{\max},\lambda$ and noise scale $\beta$ for Gumbel; the source distribution for Fisher--Rao) that interact with the shared ones. If we tuned one path more than the other, the comparison would favour it. We will therefore fix an equal tuning budget per path in advance and tune on validation data only, never on test. A second threat is that the shared learning rate, chosen for the coordinate stage, may suit one path better. With three seeds, the estimate of variability is itself uncertain.
+\textbf{Internal validity.} Holding data, network, coordinate flow, optimiser and budget fixed isolates the path, but each path has its own hyperparameters (the temperature schedule $\tau_{\max},\lambda$ and noise scale $\beta$ for Gumbel; the source distribution for Fisher--Rao) that interact with the shared ones. If we tuned one path more than the other, the comparison would favour it. We will therefore fix an equal tuning budget per path in advance and tune on validation data only, never on test. A second threat is that the shared learning rate, chosen for the coordinate stage, may suit one path better.
 
 \textbf{Construct validity.} RDKit sanitisation measures whether a molecule obeys valence rules, not whether it is chemically useful or stable; QM9 contains only small molecules, where validity is a lenient criterion. Geometry checks at 0.7~\AA\ and 2.0~\AA\ are loose and do not detect subtle bond-length errors, which is why we add $W_1$ by bond type. All rates include failed attempts in their denominators, so a path that fails earlier is not favoured.
 
-\textbf{Limitations of the data and method.} The split provenance is unverified, and the coordinate unit is assumed. Atom counts come from the training distribution and are not learned. Only the coordinate stage has been evaluated on QM9; the coordinate evaluation used 500 samples, so per-count estimates for rare sizes are unreliable. The Euler sampler had not converged at 100 steps. The Gumbel path depends on our reading of an arXiv preprint whose training and inference fields differ; if our reading is wrong, the Gumbel results do not represent the original method.
-
-\textbf{Generalizability.} Results hold for QM9, a five-element dataset of small molecules, with one compact EGNN and one coordinate flow. They may not transfer to larger drug-like molecules (e.g.\ GEOM-Drugs), to transformer-based or higher-order equivariant networks, or to other categorical variables such as sequences. We therefore present the findings as evidence about the path under a controlled setting, not as a general ranking.
+\textbf{Limitations and Generalizability.} Results hold for QM9, a five-element dataset of small molecules, with one compact EGNN and one coordinate flow. They may not transfer to larger drug-like molecules, such as those in
+GEOM-Drugs~\cite{axelrod2022geom}, to transformer-based architectures
+such as Equiformer~\cite{liao2023equiformer}, or to higher-order
+equivariant networks such as MACE~\cite{batatia2022mace}. The results should therefore not be interpreted as evidence of applicability to other molecular domains, real-world drug discovery, or broader scientific contexts without further evaluation. 
 
 \subsection{Ethics, Societal Aspects, and Sustainability}
 
-\textbf{Dual use.} Generative models for molecules can propose useful candidates, but the same models can be steered towards harmful compounds: Urbina et al.\ showed that a molecular generator used for drug discovery could be redirected to propose toxic molecules \cite{urbina2022dual}. Our models are unconditional, small, trained on 134k simple molecules, and not property-guided, so the direct risk is low. The risk grows if such paths are adopted in guided generators at scale, so we would release code and not property-optimisation tools, and we state that our validity metric says nothing about safety or toxicity.
+\textbf{Scientific integrity.} The results of this study are reported transparently, including methodological limitations, experimental settings, and relevant negative findings. Comparisons between different generative approaches is conducted under consistent experimental conditions, avoiding selective reporting or claims unsupported by the results. 
 
-\textbf{Data and fairness.} QM9 is a public computed dataset with no personal data and no human participants, so consent and anonymisation do not arise. The dataset covers a narrow chemical space, so reported quality should not be taken as evidence for use on other chemistries; validity rates on QM9 should not be advertised as general performance.
+\textbf{Responsible AI use and Dual use.} Generative models for molecules can propose useful candidates, but the same models can be steered towards harmful compounds: Urbina et al.\ showed that a molecular generator used for drug discovery could be redirected to propose toxic molecules \cite{urbina2022dual}. Our models are unconditional, small, trained on 134k simple molecules, and not property-guided, so the direct risk is low. The risk grows if such paths are adopted in guided generators at scale, so we would release code and not property-optimisation tools, and we state that our validity metric says nothing about safety or toxicity.
 
-\textbf{Sustainability.} Training and sampling consume GPU energy \cite{strubell2019energy}. We limited this by building the pipeline in verified stages, with smoke tests before long runs, by running the evaluation of the coordinate stage on CPU, and by choosing a compact 1.06M-parameter network. The batch-size sweep, which ran several training jobs to pick one checkpoint, is a real cost that we report. Better understanding of which path is more sample- and compute-efficient could reduce the cost of later work, which links the project to responsible consumption and production (SDG 12) \cite{un2015agenda}. We have not measured energy use directly, and report wall time and memory as proxies.
+\textbf{Data privacy.} QM9 is a public dataset of computationally generated molecular structures and properties, containing no personal data and involving no human participants. Consequently, privacy, consent, and anonymisation concerns are not directly applicable to this study. Data is used exclusively within the scope of the research, with the provenance of the dataset clearly acknowledged.
+
+\textbf{Sustainability.} This project aligns with the UN Sustainable Development Goals (SDGs) and the sustainability principles promoted by the Swedish Higher Education Act, which requires higher education institutions to promote sustainable development \cite{un2015agenda,swedishhighereducationact}. In particular, SDGs 7 and 13 concern energy efficiency and climate action, motivating efforts to reduce the computational energy costs associated with GPU training and ODE-based sampling \cite{un2015agenda,strubell2019energy}. SDG 12 (Responsible Consumption and Production) motivates avoiding unnecessary computational resource use through small-scale pilot tests, smoke tests, and staged experiments before committing to longer runs \cite{un2015agenda}. SDG 9 (Industry, Innovation and Infrastructure) is also relevant through the evaluation of computational efficiency, including memory consumption, latency, and execution speed, to assess the practical resource requirements of different approaches \cite{un2015agenda}. These efforts include using a compact 1.06M-parameter network, running coordinate-stage evaluation on CPU, and progressively verifying the pipeline before large-scale experiments. The batch-size sweep, which involved several training jobs to select a checkpoint, represents an additional computational cost that we report transparently. While energy consumption was not measured directly, wall-clock time and memory usage are reported as computational-efficiency indicators.
 
 \subsection{Implications and Future Work}
 
 If the comparison shows a robust difference, the practical implication is that the categorical path should be chosen explicitly when building a joint molecule generator, and compared on validity and cost, not left to the default in the original paper. If it shows none beyond the seed spread, simpler or cheaper implementations can be preferred. Either result would also inform the planning of larger experiments.
 
-The next steps follow from the limitations. (1) Close the bond-length precision gap, which matters for every metric derived from RDKit: test more Euler steps, a higher-order integrator and an exponential moving average of the weights before changing the model. (2) Repeat the comparison on a larger dataset such as GEOM-Drugs, and with a second architecture, to test whether the conclusion depends on the controlled setting. (3) Replace the training-set atom-count prior with a learned count model. (4) Add valence-aware or class-weighted objectives for bonds, reported as a separate change. (5) Verify the split provenance so that the numbers can be compared with published results.
+The next steps follow from the limitations. (1) Close the bond-length precision gap, which matters for every metric derived from RDKit: test more Euler steps, a higher-order integrator and an exponential moving average of the weights before changing the model. (2) Repeat the comparison on a larger dataset such as GEOM-Drugs, and with a second architecture, to test whether the conclusion depends on the controlled setting. (3) Replace the training-set atom-count prior with a learned count model. (4) Add valence-aware or class-weighted objectives for bonds, reported as a separate change. 
 
 %==============================================================
-\section{Conclusion}
+\section{Conclusion \pending{conclude with the answer to the research question once the results are available}.}
 %==============================================================
 
-We posed a single question: whether, for jointly generated 3D molecules, the choice between a Gumbel-Softmax path and a Fisher--Rao path for the categorical variables changes validity, geometry and cost when everything else is held fixed. We built the shared pipeline and validated its geometric stage: a coordinate flow with an equivariant network reproduces QM9 point-cloud geometry well (98.6\% of samples without overlapping or isolated atoms, pair-distance $W_1$ 0.039~\AA), with stable integration, and with bond-length precision as the remaining gap. This supports attributing later differences to the categorical path. The comparison itself is not complete in this draft, so no conclusion about the two paths is made. \pending{conclude with the answer to the research question once the results are available}.
+We posed a single question: whether, for jointly generated 3D molecules, the choice between a Gumbel-Softmax path and a Fisher--Rao path for the categorical variables changes validity, geometry and cost when everything else is held fixed. We built the shared pipeline and validated its geometric stage: a coordinate flow with an equivariant network reproduces QM9 point-cloud geometry well (98.6\% of samples without overlapping or isolated atoms, pair-distance $W_1$ 0.039~\AA), with stable integration, and with bond-length precision as the remaining gap. This supports attributing later differences to the categorical path. The comparison itself is not complete in this draft, so no conclusion about the two paths is made. 
 
 %==============================================================
-\begin{thebibliography}{99}
-\small
-\bibitem{lipman2023flow} Y.~Lipman, R.~T.~Q. Chen, H.~Ben-Hamu, M.~Nickel, and M.~Le. Flow matching for generative modeling. In \emph{International Conference on Learning Representations (ICLR)}, 2023.
-\bibitem{tong2024improving} A.~Tong, K.~Fatras, N.~Malkin, G.~Huguet, Y.~Zhang, J.~Rector-Brooks, G.~Wolf, and Y.~Bengio. Improving and generalizing flow-based generative models with minibatch optimal transport. \emph{Transactions on Machine Learning Research}, 2024.
-\bibitem{satorras2021egnn} V.~G. Satorras, E.~Hoogeboom, and M.~Welling. E(n) equivariant graph neural networks. In \emph{International Conference on Machine Learning (ICML)}, 2021.
-\bibitem{irwin2024semlaflow} R.~Irwin, A.~Tibo, J.~P. Janet, and S.~Olsson. Efficient 3D molecular generation with flow matching and scale optimal transport. arXiv:2406.07266, 2024.
-\bibitem{vignac2023digress} C.~Vignac, I.~Krawczuk, A.~Siraudin, B.~Wang, V.~Cevher, and P.~Frossard. DiGress: Discrete denoising diffusion for graph generation. In \emph{International Conference on Learning Representations (ICLR)}, 2023.
-\bibitem{eijkelboom2024vfm} F.~Eijkelboom, G.~Bartosh, C.~A. Naesseth, M.~Welling, and J.-W. van~de Meent. Variational flow matching for graph generation. In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024.
-\bibitem{hoogeboom2022edm} E.~Hoogeboom, V.~G. Satorras, C.~Vignac, and M.~Welling. Equivariant diffusion for molecule generation in 3D. In \emph{Proceedings of the 39th International Conference on Machine Learning (ICML)}, PMLR 162:8867--8887, 2022.
-\bibitem{dunn2024flowmol} I.~Dunn and D.~R. Koes. Mixed continuous and categorical flow matching for 3D de novo molecule generation. arXiv:2404.19739, 2024.
-\bibitem{dunn2024exploring} I.~Dunn and D.~R. Koes. Exploring discrete flow matching for 3D de novo molecule generation. arXiv:2411.16644, 2024.
-\bibitem{gat2024dfm} I.~Gat, T.~Remez, N.~Shaul, F.~Kreuk, R.~T.~Q. Chen, G.~Synnaeve, Y.~Adi, and Y.~Lipman. Discrete flow matching. In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024.
-\bibitem{campbell2024generative} A.~Campbell, J.~Yim, R.~Barzilay, T.~Rainforth, and T.~Jaakkola. Generative flows on discrete state-spaces: Enabling multimodal flows with applications to protein co-design. arXiv:2402.04997, 2024.
-\bibitem{stark2024dirichlet} H.~Stark, B.~Jing, C.~Wang, G.~Corso, B.~Berger, R.~Barzilay, and T.~Jaakkola. Dirichlet flow matching with applications to DNA sequence design. In \emph{International Conference on Machine Learning (ICML)}, 2024.
-\bibitem{cheng2024categorical} C.~Cheng, J.~Li, J.~Peng, and G.~Liu. Categorical flow matching on statistical manifolds. In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024.
-\bibitem{davis2024fisher} O.~Davis, S.~Kessler, M.~Petrache, \.{I}.~\.{I}.~Ceylan, M.~Bronstein, and A.~J. Bose. Fisher flow matching for generative modeling over discrete data. In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024.
-\bibitem{jang2017gumbel} E.~Jang, S.~Gu, and B.~Poole. Categorical reparameterization with Gumbel-Softmax. In \emph{International Conference on Learning Representations (ICLR)}, 2017.
-\bibitem{maddison2017concrete} C.~J. Maddison, A.~Mnih, and Y.~W. Teh. The Concrete distribution: A continuous relaxation of discrete random variables. In \emph{International Conference on Learning Representations (ICLR)}, 2017.
-\bibitem{tang2025gumbel} S.~Tang, Y.~Zhang, A.~Tong, and P.~Chatterjee. Gumbel-Softmax flow matching with straight-through guidance for controllable biological sequence generation. arXiv:2503.17361, 2025.
-\bibitem{ramakrishnan2014qm9} R.~Ramakrishnan, P.~O. Dral, M.~Rupp, and O.~A. von Lilienfeld. Quantum chemistry structures and properties of 134 kilo molecules. \emph{Scientific Data}, 1:140022, 2014.
-\bibitem{rdkit} G.~Landrum et al. RDKit: Open-source cheminformatics. \url{https://www.rdkit.org}.
-\bibitem{urbina2022dual} F.~Urbina, F.~Lentzos, C.~Invernizzi, and S.~Ekins. Dual use of artificial-intelligence-powered drug discovery. \emph{Nature Machine Intelligence}, 4:189--191, 2022.
-\bibitem{strubell2019energy} E.~Strubell, A.~Ganesh, and A.~McCallum. Energy and policy considerations for deep learning in NLP. In \emph{Proceedings of the 57th Annual Meeting of the Association for Computational Linguistics (ACL)}, 2019.
-\bibitem{un2015agenda} United Nations General Assembly. Transforming our world: The 2030 Agenda for Sustainable Development. A/RES/70/1, 2015.
-\end{thebibliography}
+\bibliographystyle{unsrt}
+\bibliography{references}
 
 %==============================================================
 \appendix
 \section*{Appendix A: AI prompt log and reproducibility}
 
-\pending{authors: add the prompt log required by the course (prompts given to the AI assistant, what was returned, and what was changed after review).}
+\pending{add the prompt log required by the course (prompts given to the AI assistant, what was returned, and what was changed after review).}
 
 \textbf{Reproduction of the coordinate-stage evaluation.}
 \begin{verbatim}
