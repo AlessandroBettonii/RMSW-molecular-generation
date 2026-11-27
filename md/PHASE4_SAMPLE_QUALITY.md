@@ -127,6 +127,14 @@ be the cause**, and Phase 5 will not by itself fix this. The same conclusion fol
 from the literature: EDM predicts only coordinates and atom types, like this model, and
 reports roughly 0.99 atom and 0.82 molecule stability on QM9.
 
+*Corrected by measurement (`PHASE5_PLAN.md` §16, 2026-11-27):* "Phase 5 will not by
+itself fix this" is wrong. Same recipe, paired draws: the Phase 5 run (bonds and charges
+added) halved the effective coordinate error, from ≈ 0.057–0.07 Å to ≈ 0.035 Å. It raised
+molecule stability from 0.0175 to 0.3915. The ladder argument above still holds as a
+statement about *scoring*: precision is the binding constraint. It does not show that
+conditioning the *generator* on a bond graph cannot reduce the error. The gain sits at
+mid `t` (`PHASE5_PLAN.md` §16.2). The original text is kept as written.
+
 The ladder is the useful artifact here: it converts a stability number into an
 **effective coordinate error**. Target: σ ≲ 0.02–0.03 Å, against ≈ 0.08 Å now, so
 roughly a 3–4× tightening is required. `scripts/evaluate_joint.py` computes the ladder
@@ -819,3 +827,13 @@ change, written up as its own named change, not another scale run.
    recovery of `z` from `x_t` as `t → 1`, which is a target/parameterization question
    (predict `x` rather than `x - z`, or reweight the loss over `t`). Both are
    measurable against §9's table on the same recipe.
+8. **New, 2026-11-27: Phase 5 changes how this record reads** (`PHASE5_PLAN.md` §16).
+   Adding bonds and charges at the same recipe moved the effective coordinate error from
+   ≈ 0.057–0.07 to ≈ 0.035 Å, without any change of path or parameterization. Read
+   together with §11, this is consistent with the coordinate + atom-type ceiling being set
+   by how much structure the input carries at mid `t`, not by budget. That is a
+   hypothesis: no ablation isolates it. Items 4 and 7 stay open. Item 7's candidates should now be measured
+   against Phase 5's table as well as §9's. Phase 5 keeps 7(b)'s symptom: its [0.9, 1)
+   coordinate loss (0.282) is higher than its [0.8, 0.9) loss (0.235). The polar-hydrogen
+   defect of item 4 largely closed in Phase 5 (O stability 0.618 → 0.876; H with an H
+   nearest neighbour 4.8 % → 0.18 %).

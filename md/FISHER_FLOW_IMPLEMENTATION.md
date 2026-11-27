@@ -15,7 +15,7 @@ What exists today, and what this plan therefore builds against:
 | Vanilla EGNN backbone, heads, coordinate flow | Complete (Phases 1-2) |
 | Gumbel-Softmax categorical path | Complete and verified (Phase 3), `src/flows/categorical/gumbel_flow.py` |
 | Joint coordinates + atom types | Complete and closed (Phase 4), records in [`PHASE4_JOINT_EVALUATION.md`](PHASE4_JOINT_EVALUATION.md) and [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md) |
-| Formal charges and bonds | **Implemented 2026-11-26** for the Gumbel path ([`PHASE5_PLAN.md`](PHASE5_PLAN.md) §15); training run pending. A Fisher run extends to charges and bonds only at equal field coverage, which now exists |
+| Formal charges and bonds | **Implemented 2026-11-26** for the Gumbel path ([`PHASE5_PLAN.md`](PHASE5_PLAN.md) §15). **Trained and evaluated 2026-11-27** ([`PHASE5_PLAN.md`](PHASE5_PLAN.md) §16; G3 passes). A Fisher run extends to charges and bonds only at equal field coverage, which now exists. §1.2 sets out what that run changes here |
 | RDKit decoding and generation evaluation | Planned, not implemented ([`PHASE6_PLAN.md`](PHASE6_PLAN.md)) |
 | Fisher-Rao categorical path | **Unimplemented stub — this document** |
 
@@ -28,6 +28,41 @@ The toy problems of §22.4 were **run, not merely specified**, before any cluste
 The endpoint parameterization is also the only one that costs nothing: it reuses the existing clean-class logit heads, the existing cross-entropy and its reduction, so it changes exactly one thing against the Phase 4 baseline. **The parameterization that makes the comparison clean is the one the toys say is biased.** §10.3 sets out the pre-committed run order that resolves this without choosing blind, and §22.5 fixes the decision rule in advance. Two further measured facts drive much of the plan below: the clean class becomes a **deterministic function of the state at `t = 1/2`** (§14.1), so both loss floors are exactly zero above it; and the per-field cross-entropy floors differ between the paths (`0.2677` against `0.5577`), so **a raw cross-path cross-entropy comparison is invalid** (§22.2, invariant I14).
 
 This is **not a numbered project phase.** Phases 1-6 are defined in the master plan and Fisher-Flow is not one of them; it is an alternative path that is developed against the already-closed Phase 4 model and gated separately (§25). Its stages deliberately mirror the Gumbel path's own history: verify the path on synthetic distributions first, then train the joint coordinate + atom-type model, and only extend to charges and bonds once Phase 5 exists for the Gumbel path, so the two paths are always compared at equal field coverage.
+
+### 1.2 Status after Phase 5 (2026-11-27)
+
+**Gates.**
+- **G0:** clear, per [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md) §11. It cleared on that section's reading, *not* on §25's literal thresholds: the 32-molecule retry reached late-`t` coordinate loss 0.447 / 0.423 and stability 0.619 / 0.176. §11 shows those samples land on the ladder rung their accuracy predicts, which rules out the path or sampler defect G0 exists to catch.
+- **F1:** settled. The recipe is 9 layers / 256 hidden, 93,750 steps, batch 32, LR `1e-4`, all weights `1.0`.
+- **Field coverage:** equal coverage exists, since the Phase 5 Gumbel run is trained and scored.
+- **Remaining before implementation:** **F0** alone, which is the acceptance of this specification, the §10.3 run order and the §26 decisions, including the new items 13 and 14.
+
+**What Phase 5 measured that changes this plan.** Same recipe, paired draws, against Phase 4 9/256:
+- coordinate MSE 0.988 → **0.674**;
+- atom stability 0.743 → **0.910**;
+- molecule stability 0.0175 → **0.3915** (QM9 0.951);
+- effective coordinate error ≈ 0.06–0.07 → **≈ 0.035 Å**.
+
+The coordinate gain sits at mid `t`: −34 % to −60 % in the [0.4, 0.8) bins, −1 % below `t = 0.1` and −8 % above 0.9. That moves three things.
+
+1. **§3's premise holds for the atom field only.** §3 says the categorical field "is not the binding constraint". Phase 5 shows that categorical *state* fed to the coordinate head (bonds) can halve the coordinate error. The two paths deliver differently informative states at mid `t`:
+   - Under Gumbel, a variable's own-state posterior is **flat in `t`**: bond 0.203–0.210 and atom 0.517–0.536 across the ten bins (`PHASE5_PLAN.md` §16.2), because the label-to-noise ratio is fixed at `β`.
+   - Under Fisher, the clean class is a **deterministic function of the state for `t > 1/2`** (§14.1).
+
+   A four-field Fisher run therefore changes how much graph information the coordinate head sees in exactly the `t` range where Phase 5's gain sits. A stability change from Fisher now has a *candidate* mechanism. It must still be shown, and the per-`t` coordinate loss is where to look.
+2. **Only the four-field comparison has resolution.** The coordinate + atom baseline scores molecule stability 0.0175 (binomial SE ≈ 0.003). The four-field baseline scores 0.3915 (SE ≈ 0.011). The Gumbel path's current categorical weaknesses are also all in the new fields:
+   - DOUBLE −43 % and TRIPLE −55 % of bonded pairs, AROMATIC +34 %;
+   - N⁺ +57 % per molecule;
+   - the bond head and the geometry agree on the full graph in only 66 % of molecules.
+
+   A coordinate + atom run cannot see any of these. §26 item 13 proposes making the first cluster run four-field.
+3. **Baselines and stale facts are updated in place, with the old values kept:**
+   - §22.3 gains the same-recipe columns beside B32_3M.
+   - §22.5's thresholds were written against B32_3M and must be re-set (§26 item 14).
+   - The test baseline is 204 (§20.3).
+   - The seed offsets now taken are listed in §17.3.
+   - The stream-seed fork of §26 item 7 was settled by Phase 5.
+   - The I14 per-field floors for the charge field (`K = 3`) and the bond field (`K = 5`, 88 % `NO_BOND`) are **not yet measured on either path**. They are owed before any four-field cross-entropy is read (gate C-b).
 
 ## 2. Scope and non-goals
 
@@ -60,6 +95,8 @@ Therefore:
 - A run that *does* raise it must explain the mechanism, because the sigma-ladder says the categorical field is not the binding constraint.
 - The comparison is scored on **categorical** quantities — per-field unweighted cross-entropy, generated class distributions against the training split, distinct compositions, endpoint margins, sampler diagnostics — and on whether the coordinate terms are left unharmed.
 - Cross-path loss comparisons use the **unweighted per-field terms, never `total`**, which is weight-dependent.
+
+*Qualified by Phase 5 (2026-11-27, §1.2):* the first two bullets hold for a coordinate + atom-type run, where they were written. At four-field coverage, the Phase 5 Gumbel run halved the coordinate error by feeding bond state to the coordinate head. A Fisher run that changes how informative that state is at mid `t` *can* move molecule stability for a categorical reason. The rule that a stability change needs a mechanism stays. The mechanism to test is now named: the per-`t` coordinate loss, compared bin by bin against Phase 5's.
 
 What Fisher-Flow is actually expected to buy is structural, and each item is a measurement, not a promise:
 
@@ -388,6 +425,8 @@ The bias has a measured mechanism, and it is confined to the first half of the t
 3. **Run 2 is (a)** if run 1 plateaus as the toys predict. Report it against both the Gumbel baseline and run 1, and label it as a **two-variable** change (path *and* objective), not a one-variable comparison.
 
 Do not collapse this into "implement (b) and see": the toys already decided the quality question once, and the plan's value is that the decision rule was written before the run.
+
+*Field coverage (added 2026-11-27):* this order is about the parameterization, and it is unchanged. Which fields run 1 covers is a separate decision, §26 item 13.
 
 
 | | **(b) endpoint — run 1** | **(a) velocity — run 2** |
@@ -822,7 +861,7 @@ class _CategoricalStepper(Protocol):                  # module-private, src/flow
 | `base.py` | **New** `sample_uniform_sphere(mask, num_classes, *, dtype, generator)` per §9.2, and `sphere_violation(s, mask) -> (most negative entry, max |norm - 1|)`. Add both to `__all__`. Nothing existing changes |
 | `joint_path.py` | `NoisyMolecularBatch.atom_source` (default `None`); **new** `JointCoordinateAtomFisherPath` with the fixed draw order of §19; add to `__all__` |
 | `objectives.py` | Extract `_prepare_joint_batch`; **new** `JointCoordinateAtomFisherObjective` publishing `fisher_path_config` (and **not** `gumbel_path_config`) in `metadata()`; add to `__all__`. `CoordinateObjective` and `JointCoordinateAtomObjective` are **not touched** (§18.3) |
-| `trainer.py` | `TrainingConfig` gains `fisher_seed` / `validation_fisher_seed` with resolved offsets distinct from the existing `+101` coordinate, `+211` data order, `+307` augmentation, `+401` gumbel and from Phase 5's proposed offsets; add them to the seeds tuple, `training_stream_seeds()`, `validation_stream_seeds()` and `to_dict()`. **New** `fit_joint_fisher_flow(...)`, a short mirror of `fit_joint_flow`. Nothing else: `_stream_generators`, the RNG capture/restore, `save_checkpoint`, `_check_resume_objective` and `_check_resume_model` are already generic over stream names and metadata keys |
+| `trainer.py` | `TrainingConfig` gains `fisher_seed` / `validation_fisher_seed` with resolved offsets distinct from the existing `+101` coordinate, `+211` data order, `+307` augmentation, `+401` gumbel and from Phase 5's proposed offsets (implemented 2026-11-26: `+601` charge_gumbel, `+701` bond_gumbel; validation `+503` gumbel, `+607` charge_gumbel, `+709` bond_gumbel); add them to the seeds tuple, `training_stream_seeds()`, `validation_stream_seeds()` and `to_dict()`. **New** `fit_joint_fisher_flow(...)`, a short mirror of `fit_joint_flow`. Nothing else: `_stream_generators`, the RNG capture/restore, `save_checkpoint`, `_check_resume_objective` and `_check_resume_model` are already generic over stream names and metadata keys |
 | `sampler.py` | **New** `FisherSamplerConfig` (frozen, validated, `to_dict()` emitting a `"fisher"` key and never a `"gumbel"` one, with the same `steps` equality assertion and a `build(...)` classmethod). `JointSamplerConfig` unchanged. `sample_molecules` accepts either config; `config=None` still builds a `JointSamplerConfig`, so default behaviour is unchanged. For the Fisher branch the state carried through the loop is the **sphere-side** `s` and the model input is `to_simplex(s)`. `GeneratedBatch` gains `path: str = "gumbel"`, `atom_sphere_state`, `max_norm_error`, `min_sphere_entry`, all defaulted, and `diagnostics()` gains the corresponding keys |
 | `models/` | **Only for parameterization (a)**, behind `EGNNConfig.atom_tangent_output: bool = False`: a `TangentVectorHead`, a `ModelPrediction.atom_tangent` field appended last, and conditional construction of the head. The flag must default to `False` and the head must not be instantiated unconditionally, because `load_state_dict` is strict and every existing Phase 4 checkpoint would otherwise fail to load. The tangent projection stays in the path, not the head, since the head has no access to `x_t` |
 | `scripts/train_joint_baseline.py` | Add `--path {gumbel,fisher}` (default `gumbel`); under `fisher`, build `FisherPathConfig` from new flags, reject the Gumbel-only flags if passed, and call `fit_joint_fisher_flow`. Record `"path"` in the run metadata |
@@ -874,7 +913,7 @@ Not a choice but a consequence of §18.2, and the same consequence [`PHASE5_PLAN
 
 ## 20. Tests
 
-House convention: one `tests/test_<topic>.py` per topic, `unittest.TestCase` grouped by subject, no pytest and no conftest. Measured baseline before any change: **151 tests, 6.33 s, OK**.
+House convention: one `tests/test_<topic>.py` per topic, `unittest.TestCase` grouped by subject, no pytest and no conftest. Measured baseline before any change: **151 tests, 6.33 s, OK**. *Baseline moved:* Phase 5 brought it to **204** (`PHASE5_PLAN.md` §15). Re-measure before the first Fisher commit.
 
 ### 20.1 New file `tests/test_fisher_flow.py`
 
@@ -907,6 +946,8 @@ House convention: one `tests/test_<topic>.py` per topic, `unittest.TestCase` gro
 ### 20.3 The one required amendment, stated honestly
 
 `tests/test_joint_trainer.py:45-50` asserts `training_stream_seeds()` and `validation_stream_seeds()` by **exact dict equality**. §17.3 adds a third key, so those two assertions must become superset assertions plus a `fisher` check. **The honest baseline claim is therefore "150 of 151 tests unchanged, 1 amended (2 assertions)", not "151 unchanged".** The alternative — leaving `training_stream_seeds()` two-keyed and threading the Fisher seed in by another route — is worse, because it breaks the invariant that `_stream_generators` can satisfy any objective's `streams` from the config alone. The same fork applies to [`PHASE5_PLAN.md`](PHASE5_PLAN.md) §8 and should be settled once for both (§26).
+
+*Settled by Phase 5 (2026-11-26):* the test kept **exact dict equality** and was extended to four keys. It is now `tests/test_joint_trainer.py:81-88`, `test_stream_seeds_are_distinct`. A `fisher` key means extending both dicts once more, to five keys. The honest claim becomes "203 of 204 unchanged, 1 amended (2 assertions)".
 
 ### 20.4 Must keep passing unchanged
 
@@ -959,28 +1000,48 @@ This corrects the natural reading of §10.3's table: the atom cross-entropy is c
 
 ### 22.3 Metrics, denominators, and the Phase 4 baseline values
 
-| Metric | Denominator / rule | Gumbel baseline |
+*Columns added 2026-11-27.* The B32_3M column is the original baseline and is kept as written. The two right-hand columns are the same-recipe baselines that F1 chose. They come from `outputs/phase4/coord_atom_L9H256_3M_eval.json` and `outputs/phase5/full_L9H256_B32_S93750_eval.json`: the same evaluation code, 2,000 samples, 100 steps, the same seeds and the same 35,978 sampled atoms, all on `cuda:0`. A coordinate + atom Fisher run pairs with the 9/256 column and a four-field run pairs with the Phase 5 column. **Pairing any 9/256 Fisher run with the B32_3M column is invalid** (R19). Read B32_3M's 8.1 s wall clock as a 4/128 number.
+
+| Metric | Denominator / rule | Gumbel baseline, Phase 4 B32_3M (4/128), original | Phase 4 9/256, same recipe | Phase 5 9/256, four fields |
+| --- | --- | --- | --- | --- |
+| Validation coordinate MSE, fixed draws | per-molecule mean over 3 components and real atoms, then over 19,835 molecules | **1.031** (coordinate-only on identical `(t,z)`: 1.0751) | 0.9879 | **0.6738** |
+| Validation atom cross-entropy, unweighted | same reduction, real atoms only | **0.3887**; references: own-state posterior 0.5250, marginal 1.1057; scale runs 0.375 / 0.371 | 0.3752 (same references) | 0.1701 (same references) |
+| **Cross-entropy gap to its own path's floor** | `term - floor`, per `t` bin (10 bins) | the only legitimate cross-path loss comparison (I14) | not yet computed | not yet computed; charge and bond floors also owed (§1.2) |
+| Share of the loss from `t < 1/2` | fraction of the term contributed by the lower half | should be ~1 for Fisher (§14.1); not meaningful for Gumbel | not meaningful | not meaningful |
+| Atom-type total variation to train | all generated real atoms (~36k at 2,000 samples) | **0.059** | 0.051 | **0.017** |
+| N / O frequency | same denominator | **0.032 / 0.044** (train 0.057 / 0.077) | 0.034 / 0.050 | 0.062 / 0.062 |
+| Distinct compositions / excess over atom counts | 2,000 attempted | **366 / 345** (matched-count train reference 227 / 206) | 349 / 328 | 338 / 317 |
+| Within-count modal share | per atom count, averaged | **0.211** (train reference 0.319) | 0.209 | 0.2445 |
+| EDM atom stability | all real atoms of all attempted samples | **0.593** (QM9 0.993) | 0.743 | **0.910** |
+| EDM molecule stability | 2,000 attempted | **0.000** (QM9 0.952); resolution 5e-4 | 0.0175 (SE ≈ 0.003) | **0.3915** (SE ≈ 0.011) |
+| One fragment at 1.6 A, type-agnostic | 2,000 attempted | **0.545** (coordinate-only 0.535; QM9 1.000) | 0.850 | 0.935 |
+| `H + N + F` count even | 2,000 attempted | **0.510** (QM9 1.000) | 0.539 | 0.708 |
+| Effective coordinate sigma from the noise ladder | ladder recomputed on the reference set every run | **~0.08 A**; molecule stability needs `<= 0.02-0.03 A` | ≈ 0.057 (atom) / ≈ 0.07 A (molecule) | **≈ 0.033 / ≈ 0.035 A** |
+| C-H inter-quartile width | contacts below 2.0 A | **0.229 A** (QM9 0.006 A) | 0.036 A | 0.020 A |
+| H-O / H-N median distance | same | **1.721 / 1.116 A** (QM9 0.964 / 1.014) | 1.737 / 1.047 A | 0.984 / 1.019 A (H-O inter-quartile 1.007 A: bonded and non-bonded contacts mixed) |
+| Pair-distance W1, Rg W1, geometry pass rate | 2,000 vs 2,000 | **0.026 / 0.017 / 0.982** | 0.041 / 0.032 / 0.999 | 0.092 / 0.079 / 0.999 (too compact: Rg −0.079 A, `PHASE5_PLAN.md` §16.7) |
+| Feasibility-violation and infeasible-state rates | per `t` bin, label-free | **no Gumbel analogue** (§14.2) | — | — |
+| Off-orthant events | count and most negative entry | **no Gumbel analogue** (§23.1) | — | — |
+| Endpoint margin distribution, near-ties below 1e-3 | per field | **mean 0.421 / median 0.490**, 19 of 2,000 — but read §14.3 before reusing this for Fisher | mean 0.434 / median 0.497, 22 near-ties | atom mean 0.509 / median 0.522, 6 near-ties; charge 1, bond 0 |
+| Sampler wall clock | 2,000 samples, 100 steps | **8.1 s** | 42.5 s | 44.4 s |
+
+**Four-field baseline, the fields a coordinate + atom run cannot see** (Phase 5 9/256, `gumbel`, against the 5,000-molecule reference of the same report; [`PHASE5_PLAN.md`](PHASE5_PLAN.md) §16.3–16.6):
+
+| Metric | Phase 5 baseline | Reference |
 | --- | --- | --- |
-| Validation coordinate MSE, fixed draws | per-molecule mean over 3 components and real atoms, then over 19,835 molecules | **1.031** (coordinate-only on identical `(t,z)`: 1.0751) |
-| Validation atom cross-entropy, unweighted | same reduction, real atoms only | **0.3887**; references: own-state posterior 0.5250, marginal 1.1057; scale runs 0.375 / 0.371 |
-| **Cross-entropy gap to its own path's floor** | `term - floor`, per `t` bin (10 bins) | the only legitimate cross-path loss comparison (I14) |
-| Share of the loss from `t < 1/2` | fraction of the term contributed by the lower half | should be ~1 for Fisher (§14.1); not meaningful for Gumbel |
-| Atom-type total variation to train | all generated real atoms (~36k at 2,000 samples) | **0.059** |
-| N / O frequency | same denominator | **0.032 / 0.044** (train 0.057 / 0.077) |
-| Distinct compositions / excess over atom counts | 2,000 attempted | **366 / 345** (matched-count train reference 227 / 206) |
-| Within-count modal share | per atom count, averaged | **0.211** (train reference 0.319) |
-| EDM atom stability | all real atoms of all attempted samples | **0.593** (QM9 0.993) |
-| EDM molecule stability | 2,000 attempted | **0.000** (QM9 0.952); resolution 5e-4 |
-| One fragment at 1.6 A, type-agnostic | 2,000 attempted | **0.545** (coordinate-only 0.535; QM9 1.000) |
-| `H + N + F` count even | 2,000 attempted | **0.510** (QM9 1.000) |
-| Effective coordinate sigma from the noise ladder | ladder recomputed on the reference set every run | **~0.08 A**; molecule stability needs `<= 0.02-0.03 A` |
-| C-H inter-quartile width | contacts below 2.0 A | **0.229 A** (QM9 0.006 A) |
-| H-O / H-N median distance | same | **1.721 / 1.116 A** (QM9 0.964 / 1.014) |
-| Pair-distance W1, Rg W1, geometry pass rate | 2,000 vs 2,000 | **0.026 / 0.017 / 0.982** |
-| Feasibility-violation and infeasible-state rates | per `t` bin, label-free | **no Gumbel analogue** (§14.2) |
-| Off-orthant events | count and most negative entry | **no Gumbel analogue** (§23.1) |
-| Endpoint margin distribution, near-ties below 1e-3 | per field | **mean 0.421 / median 0.490**, 19 of 2,000 — but read §14.3 before reusing this for Fisher |
-| Sampler wall clock | 2,000 samples, 100 steps | **8.1 s** |
+| charge CE, unweighted (Gumbel path; not comparable across paths, I14) | 0.0171 | own-state posterior 0.0514, marginal 0.0879 |
+| bond CE, all pairs / bonded pairs only (same caveat) | 0.0719 / 0.3569 | own-state posterior 0.2070, marginal 0.4417 |
+| fixed-draw recall below `t = 0.5`: DOUBLE / TRIPLE / charge −1 / charge +1 | 0.50 / 0.54 / 0.54 / 0.67 | — |
+| charge −1 / 0 / +1 | 0.0027 / 0.9825 / 0.0148 | 0.0037 / 0.9859 / 0.0104 |
+| N⁺ per molecule; net-neutral molecules | 0.246; 0.7415 | 0.156; 0.822 |
+| bonded only: SINGLE / DOUBLE / TRIPLE / AROMATIC | 0.912 / 0.019 / 0.007 / 0.063 | 0.905 / 0.033 / 0.015 / 0.047 |
+| molecules with an aromatic / a triple bond | 0.221 / 0.122 | 0.161 / 0.247 |
+| bonded pairs per molecule | 19.03 | 18.64 |
+| bond head and distance-inferred graph identical | 0.6625 | 0.993 |
+| distance-based stability, `charge_aware` / `permissive` (atom / molecule) | 0.898 / 0.2955; 0.948 / 0.5695 | 0.980 / 0.761; 0.992 / 0.898 |
+| predicted-bond valence, `neutral` / `permissive` (molecule) | 0.5555 / 0.753 | 0.751 / 0.859 (true bonds) |
+| coordinate MSE by `t` bin | `PHASE5_PLAN.md` §16.2, against 9/256 on the same draws | the mechanism check of §1.2 |
+| `uniform` start (paper-faithful): charged atoms / aromatic bonds generated | 0 / 0 | — |
 
 Every difference is reported with a **molecule-level bootstrap confidence interval** (1,000 resamples of the 2,000 molecules), because atom-level metrics are clustered within molecules and a naive binomial standard error overstates precision. A difference is real only if the paired 95% interval excludes zero.
 
@@ -1058,12 +1119,14 @@ Thresholds are stated now, before any number exists, and each is judged against 
 | **Indistinguishable because coordinate precision dominates** | **the likeliest case.** If both paths' atom stability, molecule stability and ladder sigma agree within the bootstrap interval, then stability is *uninformative* about the categorical path, and the decision falls back — by this pre-commitment — to atom-type total variation, N/O frequencies, diversity, the per-`t` cross-entropy gap to each path's own floor, the §23.1 feasibility and off-orthant diagnostics, and cost per step. Writing this down now is the point; retrofitting it after the run is how an over-claim gets published |
 | **Any molecule-stability or validity change** | report it, and attribute nothing to the categorical path without a mechanism (§3) |
 
+*Stale against the same-recipe baselines (added 2026-11-27).* The "becomes the default" thresholds above were written against B32_3M: total variation `<= 0.040` from `0.059`, N `>= 0.038`, O `>= 0.051`. The 9/256 baseline already scores 0.051 / 0.034 / 0.050, and Phase 5 scores 0.017 / 0.062 / 0.062, so Phase 5 **already meets every atom-type threshold**. As written, the rule would declare a four-field Fisher run the default without it improving anything. The "indistinguishable" row assumed molecule stability had no resolution. At four fields it does (0.3915, SE ≈ 0.011), and §1.2 names a mechanism by which the path can move it. The rule must therefore be re-set against the column the run pairs with **before** any Fisher number exists. That decision belongs to F0 and C-e, and §26 item 14 carries a proposal. The table above stays as the record of what was pre-committed against B32_3M.
+
 ### 22.6 What a Fisher run may not claim
 
-- **Not a fix for molecule stability.** The `sigma ~= 0.08 A` ladder rung is reached with perfect atom types and zero bond information, and the step sweep from 100 to 1,000 was flat. A Fisher run reporting molecule stability `0.000` has reported the geometry, not the path.
+- **Not a fix for molecule stability.** The `sigma ~= 0.08 A` ladder rung is reached with perfect atom types and zero bond information, and the step sweep from 100 to 1,000 was flat. A Fisher run reporting molecule stability `0.000` has reported the geometry, not the path. *Qualified 2026-11-27 (§1.2):* this holds for a coordinate + atom run. At four fields, a stability difference against Phase 5 is admissible as a path effect **only** with the per-`t` coordinate-loss evidence of §1.2 item 1 beside it.
 - **Not a reproduction of the paper's QM9 numbers** (`98.6 / 95.3 / 88.2`): different backbone, no charges or bonds before Phase 5, no RDKit before Phase 6, unverified split provenance, a small fraction of the usual training budget.
 - **Not a comparison against the paper's Gaussian-prior / endpoint / cosine SimplexFlow variant**, which the paper itself reports as substantially better. Until that variant is implemented, "Fisher-Flow was worse" is a statement about the path *this plan* implements.
-- **Nothing about charges or bonds**, which are untouched before Phase 5, and nothing about chemical validity before the decoder gates.
+- **Nothing about charges or bonds**, which are untouched before Phase 5, and nothing about chemical validity before the decoder gates. *Updated 2026-11-27:* Phase 5 exists, so a four-field run may report charge and bond results against the four-field table of §22.3. The validity part stands until Phase 6's G6 and G8 pass, and G8 is not met by the Gumbel baseline either (charge-aware atom stability 0.898).
 - **No "better path" claim from a raw per-field cross-entropy comparison** (I14).
 - **No cross-parameterization loss comparison** between (a) and (b) (§10.3).
 - **Not "the paper's headline configuration"** while OT coupling is off by default (§11.3).
@@ -1150,6 +1213,12 @@ Defaults are the baseline, one group changes at a time, selection on validation 
 | R26 | **The prior's boundary mass breaks a later simplex-side rewrite** | Low, deferred | M16 predicts the rate |
 | R27 | **`outputs/` is gitignored**, so a results JSON is not recoverable from a fresh clone | Low | the same unresolved decision as the Gumbel and Phase 5 records (§26) |
 
+*Re-graded 2026-11-27, after Phase 5:*
+- **R23** is now **High**: Phase 5 exists, and §26 item 13 proposes that run 1 cover charges and bonds.
+- **R17** applies only to a coordinate + atom run. At four fields the baseline has stability resolution.
+- **R19** now has a concrete trap: two Gumbel baselines exist at different recipes, and B32_3M must not be paired with a 9/256 Fisher run.
+- **New R28 (Medium):** the §22.5 thresholds, written against B32_3M, are already met by the same-recipe Gumbel baseline. Applied unchanged, they would make Fisher the default without any improvement. Detection: §26 item 14 must be settled before C-e.
+
 Open questions that are not yet decisions: whether a closed-form analogue of the Gumbel path's exact-posterior reference exists for this path on *molecular* states (the §22.4 oracle is for the context-free toy), which is what `scripts/evaluate_joint.py`'s `own_state_posterior` would need; and whether the per-molecule OT cost should be normalized by variable count or restricted to within-count groups (§11.3), which the paper does not address.
 
 ### 24.1 Acceptance checklist
@@ -1173,7 +1242,7 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 - Every run logs the full §23.1 diagnostic set, including the feasibility-violation rate, the infeasible-state rate, off-orthant events and `max |logit|` by `t` bin.
 - The full path config is serialized into every checkpoint and manifest, and a resume refuses a changed config **by field name**.
 - Cross-run comparisons use unweighted per-field terms (I13); cross-**path** comparisons use `term - floor` per `t` bin (I14); no table reports `total` across runs.
-- 150 of the 151 existing tests pass unchanged, and the one amendment is recorded (§20.3).
+- 150 of the 151 existing tests pass unchanged, and the one amendment is recorded (§20.3). *Baseline moved:* 203 of 204, with `test_stream_seeds_are_distinct` extended to five keys.
 - The §22.5 decision rule and the §22.6 claim limits are in the results document **before** its numbers are filled in.
 - Real QM9 molecules score near the ceiling on every newly introduced metric before a single generated sample is scored with it.
 
@@ -1193,6 +1262,13 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 | **C-e** | the §22.5 decision rule and §22.6 claim limits are written into the results document | filling in that document's numbers |
 | **G6 / G8** (inherited) | decoder correctness on real molecules; a checkpoint worth measuring (charge-aware atom stability `>~ 0.95`, equivalently `sigma <~ 0.03 A`) | any headline validity number, and any reading of validity as a model result rather than a geometry result |
 
+**Gate status, 2026-11-27.**
+- **G0:** clear, on `PHASE4_SAMPLE_QUALITY.md` §11's reading. The row's literal thresholds were not met (§1.2).
+- **F1:** settled, 9/256 at 93,750 steps.
+- **Phase 5 coverage:** exists, and is trained and scored.
+- **Still open: F0** (this plan's acceptance, including §26 items 13 and 14), and everything downstream of it.
+- **Inherited:** G8 is not met by the Gumbel baseline (charge-aware atom stability 0.898).
+
 Implementation order, each step independently testable: the path module (§17.1) → the `base.py` prior → the joint path → the objective → the trainer seeds → the sampler → the scripts → the jobs. Parameterization (a) follows as run 2 per §10.3. Charges and bonds come after Phase 5 exists for the Gumbel path, so the two paths are always compared at equal field coverage.
 
 ## 26. Open items needing a decision
@@ -1202,13 +1278,31 @@ Implementation order, each step independently testable: the path module (§17.1)
 3. **Smoothing `eps`.** Recommendation: **`1e-3`**, with `0` retained as the literal-Algorithm-1 baseline. Note there is no exact oracle for `eps > 0` (§22.4).
 4. **Orthant and off-support policies.** Both are first-class sampler decisions, not rounding cleanup (§14.2, §23.1). Recommendation: **`project` for both**, counted and reported, with `none` available as a diagnostic.
 5. **Logit clamp.** Recommendation: **`+-15`**, measured to cost essentially nothing while the zero floor leaves logits otherwise unbounded (§14.3).
-6. **Stream name and seed offsets.** Recommendation: `fisher`, with offsets distinct from the existing four and from Phase 5's proposed ones. Effectively one-way, since the layout is recorded in `rng_state` and `training_config`.
-7. **The stream-seed test amendment** (§20.3). Accept the two-assertion edit, or keep `training_stream_seeds()` two-keyed and thread the seed in another way (recommended against). The same fork applies to Phase 5 and should be settled once for both.
+6. **Stream name and seed offsets.** Recommendation: `fisher`, with offsets distinct from the existing four and from Phase 5's proposed ones. Effectively one-way, since the layout is recorded in `rng_state` and `training_config`. *Taken as of 2026-11-27:* training `+101 / +211 / +307 / +401 / +601 / +701`, validation `+503 / +607 / +709` (§17.3).
+7. ~~**The stream-seed test amendment** (§20.3). Accept the two-assertion edit, or keep `training_stream_seeds()` two-keyed and thread the seed in another way (recommended against). The same fork applies to Phase 5 and should be settled once for both.~~ **Settled by Phase 5:** the dict was extended and kept as exact equality. Fisher extends it to five keys.
 8. **OT coupling: implement at all?** Per-variable is incoherent (`78%` relabelling); per-molecule cuts the cost by `~42%` at every batch size but has three issues the paper is silent on. Recommendation: **implement molecule-scope, off by default**, and state that the baseline is therefore not the paper's headline instantiation.
 9. **`t` sampling distribution.** Uniform wastes half the batch on a solved problem (§14.1). Recommendation: keep **uniform** for the comparison run, since the baseline used it, and treat a biased `t` as a retraining ablation.
 10. **The `own_state_posterior` reference** has no molecular Fisher analogue in hand. Recommendation: **omit it for Fisher checkpoints**; do not substitute a different reference under the same name.
 11. **Confirm the claim boundary** of §3 and §22.6.
 12. **`outputs/` is gitignored**, so a results JSON is not recoverable from a fresh clone — the same unresolved decision as the Gumbel and Phase 5 records.
+13. **New, 2026-11-27: the field coverage of run 1.** Options:
+    - **(a)** Keep the original staging. Run 1 is coordinate + atom against Phase 4 9/256, and four fields follow.
+    - **(b)** Make run 1 four-field against Phase 5 run 1, with the coordinate + atom run optional.
+
+    Both are one-variable path comparisons at equal coverage, and both cost one 93,750-step 9/256 run. Against (a): its baseline has molecule stability 0.0175, which cannot separate the paths, and every categorical weakness the Gumbel path now shows is in charges and bonds (§1.2 item 2). Against (b): more code must pass before the first submission, namely the `K = 3` and bond-shaped toy tiers (R23) and the charge and bond I14 floors. Each of those is CPU-minutes. **Recommendation: (b).** The path module is per field by construction (§2 item 2), so (b) adds tests, not architecture. The parameterization order of §10.3 applies unchanged within (b).
+14. **New, 2026-11-27: re-set §22.5's thresholds** against the paired column, before any Fisher number exists (R28). *Proposal, not adopted*, for a four-field run against Phase 5. **Fisher becomes the default** only if all of these hold:
+    - bonded-only DOUBLE `>= 0.022` and TRIPLE `>= 0.010`, which is within 1.5x of train (0.033 / 0.015; Phase 5 scores 0.019 / 0.007);
+    - molecules with a triple bond `>= 0.165`, within 1.5x of 0.247 (Phase 5 scores 0.122);
+    - N⁺ per molecule within 1.5x of the reference 0.156 (Phase 5 scores 0.246);
+
+    and nothing regresses beyond the paired bootstrap interval or these margins:
+    - atom-type total variation `<= 0.025`;
+    - molecule stability not worse by more than 0.02;
+    - atom stability not worse by more than 0.010;
+    - paired coordinate MSE not worse by more than 0.005;
+    - within-count modal share in `[0.20, 0.40]`.
+
+    The "retained" and "abandoned" rows keep their structure. Recommendation: adopt this form. The exact numbers are the user's call, and they must be fixed before the run.
 
 ## 27. References and provenance
 

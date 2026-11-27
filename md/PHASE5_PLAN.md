@@ -1,5 +1,15 @@
 # Phase 5 plan: formal charges and undirected bonds
 
+**Status (2026-11-27): run 1 trained and evaluated; gate G3 passes; §16.** Measured against
+the same-recipe Phase 4 model on paired draws:
+- **Coordinates:** validation MSE 0.988 → 0.674.
+- **Samples:** atom stability 0.743 → 0.910 and molecule stability 0.0175 → 0.3915 (`neutral`; QM9 0.993 / 0.951). The effective coordinate error is ≈ 0.035 Å, down from ≈ 0.06–0.07.
+- **New heads:** no collapse, so G4 is not triggered.
+
+This **falsifies** §1's "not a fix for the geometry problem" and §14 item 6; §16.8 says
+why. Still wrong: compact molecules, too few double and triple bonds, and
+over-generated N⁺ (§16.7).
+
 **Status (2026-11-26): implemented; gate G2 passes locally.** 204 tests pass: the 151
 existing ones, one of them updated because it pinned the exact stream-seed dict, plus 53
 new ones. The tiny smoke path (§11) trains and evaluates end to end on real QM9 batches
@@ -62,6 +72,13 @@ charges, real QM9 scores 0.979 atom / 0.745 molecule under `charge_aware`, **bel
 `neutral`'s 0.993 / 0.951. Most charge labels in these `.smol` files are not formal
 charges: 89.6 % of charged molecules have a non-zero net charge. The representation
 still becomes complete enough for Phase 6. The stability ceiling claim is withdrawn.
+
+*Corrected by measurement (§16, 2026-11-27):* the first claim of this section is also
+wrong. Run 1 halved the effective coordinate error, from ≈ 0.06–0.07 Å to ≈ 0.035 Å, and
+raised molecule stability from 0.0175 to 0.3915 against the same-recipe Phase 4 model.
+The σ-ladder argument above correctly identifies coordinate precision as the binding
+constraint. It does not show that bond information cannot *reduce* that error; §16.8
+explains the difference.
 
 ## 2. Gate G0: the Phase 4 follow-ups constrain when this starts
 
@@ -749,6 +766,15 @@ of it. The heteroatom under-generation defect has a sampler component. Pinned by
 | **G3** | The Phase 5 run did not damage what worked and the new heads learned something | unweighted per-field validation terms vs §6's references (**I13**); coordinate and atom terms vs the same-recipe Phase 4 baseline; class-resolved bond and charge diagnostics (§5.2, §12.1); the three stability variants on QM9 and on samples | the weighting decision, and Phase 6 |
 | **G4** | Weighting is needed | only if G3 shows collapse per §7's definition; then the single recorded change `w_atom=0.2`, selected on fixed-RNG validation | a second training run |
 
+**Gate status, 2026-11-27.**
+- **G0:** clear (`PHASE4_SAMPLE_QUALITY.md` §11).
+- **G1:** confirmed, 9/256 at 93,750 steps.
+- **G2:** passed.
+- **G3:** passes on run 1 (§16.2–16.4).
+- **G4:** not triggered (§16.3).
+
+Phase 6 is unblocked. Its G8 is not met (charge-aware atom stability 0.898).
+
 **Gate status, 2026-11-26.** G0 is inconclusive a second time. Implementation went ahead
 at the user's discretion, on the grounds in §2. The `MOLECULES=32` retry is still owed
 before the training run. G1 is measured, and capacity 9/256 at 93,750 steps is proposed,
@@ -784,7 +810,9 @@ machinery lands.
 5. **The `AROMATIC` bond-order convention for §12.3** (1.5 is proposed) is a
    choice, not a specified value. It affects only the new valence-consistency
    check, not the loss or the path.
-6. **Phase 5 will not fix the geometry problem** (§1). The G1 scale runs left the
+6. **Falsified by run 1 (§16):** molecule stability is 0.3915, not "a few percent", and
+   the effective coordinate error halved. The original item is kept below as written.
+   **Phase 5 will not fix the geometry problem** (§1). The G1 scale runs left the
    effective coordinate error at ≈ 0.06–0.07 Å (`PHASE4_SAMPLE_QUALITY.md` §9.3),
    down from 0.08 Å, so Phase 5's samples will still score a few percent molecule
    stability. Judge the new heads by §12's class-resolved diagnostics, not by
@@ -860,3 +888,239 @@ values (101 / 401, 1,000,003 / 1,000,506) are still pinned unchanged.
 about 18 s, mostly split loading. `evaluate_joint.py` on that checkpoint with 24
 samples, 5 steps and both starts completes in about 18 s. Maximum bond asymmetry is
 0.0 and per-field tangency is ≤ 1.3e-7 in both runs.
+
+## 16. Run 1 results (2026-11-27): gate G3
+
+**Provenance.**
+- **Checkpoint:** `checkpoints/joint/full_L9H256_B32_S93750/best.pt`, step 93,713 of 93,750, 8.79M parameters.
+- **Training:** `sbatch jobs/joint_train_full.slurm` with no overrides, which is §14 item 2's recipe: 9 layers / 256 hidden, batch 32, LR 1e-4, all loss weights 1.0. Log: `logs/phase5/full_L9H256_B32_S93750.log`.
+- **Evaluation:** `jobs/joint_eval.slurm`, job 5851922 on a GH200. Log: `logs/phase5/joint_eval_5851922.out`. Report: `outputs/phase5/full_L9H256_B32_S93750_eval.json`, force-added in commit 8004604.
+- **Samples:** the cluster wrote `outputs/phase5/full_L9H256_B32_S93750_samples.pt`, but the file has not been pulled to the laptop.
+
+**The comparison is paired.** The baseline is the same-recipe Phase 4 checkpoint
+`coord_atom_L9H256_3M`, recorded in `PHASE4_SAMPLE_QUALITY.md` §9 with report
+`outputs/phase4/coord_atom_L9H256_3M_eval.json`. The two reports share:
+- the fixed validation draws: coordinate seed 1,000,003 and atom Gumbel seed 1,000,506, plus charge 1,000,610 and bond 1,000,712 for Phase 5;
+- the 19,835 validation molecules;
+- the sampling seed, so the count prior drew the same 35,978 atoms in both.
+
+Numbers are *measured* unless marked *computed* (arithmetic on measured numbers) or
+*hypothesis*. The Phase 4 B32_3M baseline (4/128; atom 0.593 / molecule 0.000) is a
+different recipe. It stays on the record where it was, and appears below only in
+columns labelled with its name.
+
+### 16.1 Training
+
+Train and validation track each other at every epoch. At epoch 31 the total is
+0.9341 (train) and 0.9329 (validation). The validation terms per field are coordinates 0.6738,
+atom 0.1701, charge 0.0171 and bond 0.0719. The last three epochs gained only 0.0019 in validation total, with the cosine schedule
+at its floor. There is no overfitting, and this recipe's budget is used up. Nobody has tested whether a longer
+schedule helps *this* objective (§16.9).
+
+### 16.2 G3 part 1: nothing that worked was damaged, and the coordinates improved
+
+Fixed-draw validation, unweighted per-field terms (I13):
+
+| Term | Phase 4 9/256 | **Phase 5** | Context-free references |
+| --- | --- | --- | --- |
+| coordinate MSE | 0.9879 | **0.6738** | coordinate-only 4/128: 1.0751 (capacity-mismatched, as the log warns) |
+| atom CE | 0.3752 | **0.1701** | own-state posterior 0.5250, marginal 1.1057 |
+| atom accuracy | 0.853 | **0.938** | — |
+| charge CE | — | **0.0171** | own-state posterior 0.0514, marginal 0.0879 |
+| bond CE, all pairs | — | **0.0719** | own-state posterior 0.2070, marginal 0.4417 |
+| bond CE, bonded pairs only | — | 0.3569 | — |
+
+Coordinate MSE by time bin, on the same draws:
+
+| `t` bin | [0,.1) | [.1,.2) | [.2,.3) | [.3,.4) | [.4,.5) | [.5,.6) | [.6,.7) | [.7,.8) | [.8,.9) | [.9,1) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Phase 4 9/256 | 0.720 | 0.881 | 1.066 | 1.260 | 1.408 | 1.446 | 1.335 | 1.022 | 0.439 | 0.307 |
+| **Phase 5** | 0.715 | 0.835 | 0.919 | 0.952 | 0.931 | 0.820 | 0.642 | 0.410 | 0.235 | 0.282 |
+| change (*computed*) | −1 % | −5 % | −14 % | −24 % | −34 % | −43 % | −52 % | −60 % | −46 % | −8 % |
+| coordinate-only 4/128 | 0.720 | 0.882 | 1.071 | 1.276 | 1.442 | 1.506 | 1.450 | 1.238 | 0.714 | 0.453 |
+
+The gain is concentrated at mid `t`, peaks in [0.7, 0.8), and nearly vanishes at both
+ends. The [0.9, 1) bin (0.282) now sits *above* [0.8, 0.9) (0.235). That fits
+`PHASE4_SAMPLE_QUALITY.md` §12 item 7(b), the ill-conditioned recovery of `z` from `x_t` as
+`t → 1`, but it was not tested here.
+
+The own-state posteriors are flat in `t`: atom 0.517–0.536 and bond 0.203–0.210 over
+the ten bins. The Gumbel path's label-to-noise ratio is fixed at `β`
+(`GUMBEL_INCREASING_SIGNAL_PATH.md` §1), so one noisy bond state tells as much about
+its own class at every `t`. The bond term itself falls from 0.118 at `t < 0.1` to
+0.001 at `t ≥ 0.9`, so the late-`t` certainty comes from context, mostly the
+coordinates.
+
+### 16.3 G3 part 2: the new heads learned, class by class
+
+Fixed-draw argmax recall / precision against the clean labels. Accuracy says nothing
+about these heads (§5.2).
+
+| Class (validation support) | all `t` | `t ∈ [0, 0.5)` | `t ∈ [0.9, 1]` |
+| --- | --- | --- | --- |
+| charge −1 (1,415) | 0.67 / 0.87 | 0.54 / 0.81 | 0.95 / 1.00 |
+| charge +1 (3,706) | 0.76 / 0.89 | 0.67 / 0.84 | 0.96 / 0.96 |
+| SINGLE (334,844) | 0.87 / 0.92 | 0.79 / 0.86 | 1.00 / 1.00 |
+| DOUBLE (12,056) | 0.67 / 0.85 | 0.50 / 0.76 | 0.98 / 1.00 |
+| TRIPLE (5,468) | 0.72 / 0.86 | 0.54 / 0.76 | 1.00 / 1.00 |
+| AROMATIC (17,298) | 0.83 / 0.90 | 0.74 / 0.85 | 1.00 / 0.99 |
+
+**§7's collapse definition is not met.** Generated bonded pairs are 12.09 % of all
+pairs against 11.80 % in training, and ±1 recall is far from zero. **G4 is not
+triggered, so there is no weighting run.** Below `t = 0.5` the head under-predicts every
+rare class. For DOUBLE it predicts 3,982 against a support of 6,094. That matters for §16.7.
+
+### 16.4 Samples: the step change in stability
+
+2,000 samples and 100 Euler steps. The reference is 5,000 training molecules scored by the same
+code in the same report. The `neutral` table is primary (§14 item 9).
+
+| Metric | Phase 4 9/256 `gumbel` | **Phase 5 `gumbel`** | Phase 5 `uniform` | QM9 reference |
+| --- | --- | --- | --- | --- |
+| atom stability | 0.743 | **0.910** | 0.816 | 0.993 |
+| molecule stability | 0.0175 | **0.3915** | 0.1385 | 0.951 |
+| stable and connected | 0.017 | 0.384 | 0.1195 | 0.951 |
+| connected (distance bonds) | 0.345 | 0.8465 | 0.263 | 0.9996 |
+| one fragment at 1.6 Å, type-agnostic | 0.850 | 0.935 | 0.716 | 0.9996 |
+| `H + N + F` even | 0.539 | 0.708 | 0.5205 | 1.000 |
+| over- / under-valent atoms | 0.062 / 0.196 | 0.037 / 0.053 | 0.018 / 0.166 | 0.003 / 0.004 |
+| stable H / C / N / O | 0.878 / 0.581 / 0.602 / 0.618 | 0.986 / 0.842 / 0.697 / 0.876 | 0.891 / 0.665 / 0.912 / 0.965 | 1.000 / 0.989 / 0.957 / 0.999 |
+| atom-type TV; N / O frequency | 0.051; 0.034 / 0.050 | 0.017; 0.062 / 0.062 | 0.117; 0.006 / 0.024 | train 0.057 / 0.077 |
+| distinct compositions (excess); within-count modal share | 349 (328); 0.209 | 338 (317); 0.2445 | 248 (227); 0.264 | 227 (206); 0.319 |
+| C-H inter-quartile width | 0.036 Å | **0.020 Å** | 0.033 Å | 0.006 Å |
+| C-C inter-quartile width | 0.101 Å | 0.062 Å | 0.083 Å | 0.045 Å |
+| H whose nearest neighbour is H | 4.8 % | 0.18 % | 5.3 % | 0 % |
+| pair-distance W1; Rg W1; Rg mean difference | 0.041; 0.032; −0.032 Å | 0.092; 0.079; **−0.079 Å** | 0.173; 0.118; +0.115 Å | — |
+| sampler: `SIMPLEXPROJ`, max tangency, bond asymmetry | 0; 7.2e-7; — | 0; ≤ 8.9e-7 per field; 0.0 | 0; 8.3e-7; 0.0 | — |
+| atom endpoint near-ties (< 1e-3) | 22 | 6 | 41 | — |
+| wall clock, 2,000 samples | 42.5 s | 44.4 s | 44.3 s | — |
+
+The molecule-stability difference is about 34 binomial standard errors
+(0.011 and 0.003, *computed*). The plan's molecule-level bootstrap was not run, because the
+samples file is not local, and at this effect size it cannot change the conclusion.
+`uniform`'s high N and O stability comes from 0.006 / 0.024 of the atoms, so a
+selection effect is likely, as in `PHASE4_SAMPLE_QUALITY.md` §9.4. **`gumbel` stays the
+default** on every distributional metric and on molecule stability.
+
+### 16.5 Effective coordinate error
+
+This report's noise ladder gives, as atom / molecule stability:
+
+| σ (Å) | 0.00 | 0.01 | 0.02 | 0.03 | 0.05 | 0.08 |
+| --- | --- | --- | --- | --- | --- | --- |
+| stability | 0.993 / 0.951 | 0.988 / 0.907 | 0.969 / 0.764 | 0.930 / 0.503 | 0.781 / 0.079 | 0.606 / 0.002 |
+
+Phase 5's 0.910 / 0.3915 lies between the 0.03 and 0.05 rungs. Linear interpolation
+(*computed*) gives **σ ≈ 0.033 Å from atom stability and ≈ 0.035 Å from molecule
+stability**, against ≈ 0.057 / ≈ 0.07 Å for Phase 4 9/256 (`PHASE4_SAMPLE_QUALITY.md` §9.3). The coordinate error has roughly halved.
+The two readings agree, as they did for every Phase 4 run, so the samples still land where
+their accuracy predicts, which rules out a sampler defect. For comparison, EDM's published 0.82 molecule
+stability sits at ≈ 0.016 Å on this ladder (*computed*; a ladder equivalent only,
+since model errors are not isotropic Gaussian). `PHASE6_PLAN.md`'s G8 asks for
+charge-aware atom stability ≳ 0.95; it is **0.898**, so it is not met.
+
+### 16.6 Charges and bonds in the samples
+
+Generated (`gumbel`) against the 5,000 reference molecules of the same report:
+
+| Quantity | Generated | Reference |
+| --- | --- | --- |
+| charge −1 / 0 / +1 | 0.0027 / 0.9825 / 0.0148 | 0.0037 / 0.9859 / 0.0104 |
+| N⁺ / N⁻ / C⁺ per molecule (*computed*) | 0.246 / 0.049 / 0.020 | 0.156 / 0.057 / 0.031 |
+| molecules with a charged atom; net charge zero | 0.2705; 0.7415 | 0.2018; 0.822 |
+| bonds, all pairs: NO_BOND / SINGLE / DOUBLE / TRIPLE / AROMATIC | 0.8791 / 0.1102 / 0.0023 / 0.0008 / 0.0076 | 0.8823 / 0.1065 / 0.0039 / 0.0018 / 0.0055 |
+| bonded only: SINGLE / DOUBLE / TRIPLE / AROMATIC | 0.912 / 0.019 / 0.007 / 0.063 | 0.905 / 0.033 / 0.015 / 0.047 |
+| bonded pairs per molecule | 19.03 | 18.64 |
+| molecules with an aromatic / a triple bond | 0.221 / 0.122 | 0.161 / 0.247 |
+| bond head vs distance-inferred graph: edge precision / recall / order agreement / identical graph | 0.976 / 0.995 / 0.979 / **0.6625** | 0.9996 / 1.000 / 0.992 / 0.993 |
+
+`uniform` generates **no charged atom and no aromatic bond**, which is §12.5's
+exact-posterior prediction, now seen on a trained model. `gumbel` recovers every class.
+
+Stability variants, each against its ceiling in the same report:
+
+| Check, atom / molecule | `neutral` | `charge_aware` | `permissive` |
+| --- | --- | --- | --- |
+| distance-based, generated | **0.910 / 0.3915** | 0.898 / 0.2955 | 0.948 / 0.5695 |
+| distance-based, QM9 ceiling | 0.993 / 0.951 | 0.980 / 0.761 | 0.992 / 0.898 |
+| predicted-bond valence, generated | 0.959 / 0.5555 | 0.952 / 0.440 | 0.981 / 0.753 |
+| the same check with true bonds, QM9 ceiling | 0.976 / 0.751 | 0.976 / 0.672 | 0.990 / 0.859 |
+
+This report's `charge_aware` and `permissive` ceilings (0.761 / 0.898) differ from
+§12.4's (0.745 / 0.889), while `neutral` matches (0.951). Nobody has investigated why. Each number
+here is quoted against the reference line of its own report.
+
+### 16.7 What is still wrong
+
+1. **The molecules are too compact.** The radius-of-gyration mean difference is −0.079 Å
+   (9/256: −0.032), and the pair-distance mean difference is −0.092 Å. The deficit grows
+   with size, from −0.056 Å at 13 atoms to −0.12 Å at 22–23 atoms (per-count rows with
+   ≥ 50 samples). Pooled pair W1 runs 0.026 → 0.041 → 0.092 across
+   B32_3M → 9/256 → Phase 5. That continues `PHASE4_SAMPLE_QUALITY.md` §9.5's trend:
+   local geometry improves while the pooled metric worsens. *Hypothesis:* half as many
+   molecules with a triple bond (linear and extended) and a third more with an
+   aromatic bond (rings) would make molecules more compact. The samples file can test it:
+   compare the Rg deficit by bond content.
+2. **Rare bond classes are under-generated:** DOUBLE −43 % and TRIPLE −55 % of bonded pairs,
+   while AROMATIC is +34 %. Late-`t` recall is ≈ 1.0, but below `t = 0.5` the head
+   under-predicts these classes (§16.3), and §12.5 measured that the replicator field
+   amplifies the majority class even with an exact posterior. Per §14 item 10, both the
+   head's early-`t` calibration and the sampler are candidate levers. Neither is tested.
+3. **Charges:** +1 is over-generated by 42 %, mostly N⁺ (+57 % per molecule), and −1 is under. Net-neutral
+   molecules are 0.7415 against 0.822. Per §12.4 this is fidelity to a dataset
+   convention, not formal-charge chemistry.
+4. **N is the least stable element** (0.697 against 0.957).
+5. **The bond head and the geometry disagree on the graph in 34 % of molecules**
+   (identical graph 0.6625 against 0.993 on real data). The head predicts 2 % more bonds
+   than the distances support (38,055 against 37,353).
+
+### 16.8 Reading: why molecule stability rose 22×
+
+**The metric is steep** (*computed*). Molecules average 17.99 atoms, so unstable atoms per
+molecule fell from 4.63 to 1.63, a 2.8× reduction. If unstable atoms were independent,
+molecule stability would go from exp(−4.63) = 0.010 to exp(−1.63) = 0.196, a 20× rise.
+The measured rise is 0.0175 → 0.3915 (22×), higher at both ends because errors cluster in
+some molecules. The ladder says the same: moving σ from 0.05 to 0.03 Å takes molecule
+stability from 0.079 to 0.503. **A 22× rise is what halving σ buys on this metric.**
+Nothing beyond the coordinate improvement is needed to explain it.
+
+**The coordinates really improved.** The stability metric infers bonds from distances and
+never reads the bond head, so the rise is a geometry result. C-H and C-C widths, the
+H-H nearest-neighbour rate and O stability (0.618 → 0.876) all agree with it.
+
+**Mechanism** (*hypothesis*, supported by the per-`t` profile, with no ablation): the network now
+sees the noisy bond state, about 158 pair variables per molecule, as input.
+- At `t ≈ 0` the coordinates are pure noise, and a graph cannot say where atoms are, since any rotation fits it equally well. The gain is −1 %.
+- At mid `t` the coordinates fix the rough layout but are too noisy to show which atoms are bonded. The bond state supplies that, and the coordinate head can put atoms at bond distances. The gain peaks at −60 % in [0.7, 0.8).
+- At `t ≥ 0.9` the distances identify the graph on their own (bond term 0.001), so the extra input is redundant. The gain is −8 %.
+
+Errors fixed mid-trajectory are the ones late steps cannot repair. Phase 4's samples had
+near-correct medians with spreads that were too wide (`PHASE4_SAMPLE_QUALITY.md` §9), which is
+what wrong local topology looks like. Charges were added in the same run. With 98.5 %
+neutral labels they carry far less information than the bonds, so the bonds are the likely
+carrier, but no run separates the two.
+
+**What this corrects.** §1's "Phase 5 is not a fix for the Phase 4 geometry problem"
+and §14 item 6's "a few percent molecule stability" are **falsified**.
+`PHASE4_SAMPLE_QUALITY.md` §4.1 was right that coordinate precision is the binding
+constraint, and it still is: Phase 5's samples sit on the rung their σ predicts. The
+wrong step was the inference from "the rung is reached with true types and no bonds"
+to "bond information cannot help". The ladder measures how *scoring* depends on σ, not
+how much error the *generator* makes with and without a graph to condition on. For the
+same reason, §9's reading that the `t < 0.8` bins were at their floor holds only for
+a coordinate + atom-type input.
+
+**What it does not show.** EDM reaches ≈ 0.82 on this metric without bonds, so the
+Phase 4 ceiling was a property of this model and its training. The bonds compensate for that
+ceiling; they do not explain it. The result is also still 0.39 against a 0.951 ceiling.
+
+### 16.9 Gate status and next measurements
+
+- **G3 passes. G4 is not triggered.** Phase 6, which G3 blocked (§13), may start. Its G8 is
+  not met, so any Phase 6 validity number is still limited by the geometry.
+- Next, cheapest first:
+  1. Pull the samples file and test §16.7 item 1's compaction hypothesis.
+  2. Rare bond classes (§16.7 item 2): no experiment is designed yet. Both candidate levers, the head's early-`t` calibration and the sampler, are inference-time or head questions, not loss weighting (G4 stays untriggered).
+  3. Separating bonds from charges needs a coordinate + atom + bond run. That is a training run, and `--fields` offers only `coord-atom` and `all`.
+- Whether a longer schedule helps this objective is open. `PHASE4_SAMPLE_QUALITY.md` §12 item 1's "do not run another scale variant" was established for the coordinate + atom-type objective. It does not carry over automatically, but it is not recommended before items 1–2.
+- The Fisher-Flow plan's baselines now include this run (`FISHER_FLOW_IMPLEMENTATION.md` §1.2, §22.3).
