@@ -15,7 +15,7 @@ What exists today, and what this plan therefore builds against:
 | Vanilla EGNN backbone, heads, coordinate flow | Complete (Phases 1-2) |
 | Gumbel-Softmax categorical path | Complete and verified (Phase 3), `src/flows/categorical/gumbel_flow.py` |
 | Joint coordinates + atom types | Complete and closed (Phase 4), records in [`PHASE4_JOINT_EVALUATION.md`](PHASE4_JOINT_EVALUATION.md) and [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md) |
-| Formal charges and bonds | Planned, not implemented ([`PHASE5_PLAN.md`](PHASE5_PLAN.md)) |
+| Formal charges and bonds | **Implemented 2026-11-26** for the Gumbel path ([`PHASE5_PLAN.md`](PHASE5_PLAN.md) §15); training run pending. A Fisher run extends to charges and bonds only at equal field coverage, which now exists |
 | RDKit decoding and generation evaluation | Planned, not implemented ([`PHASE6_PLAN.md`](PHASE6_PLAN.md)) |
 | Fisher-Rao categorical path | **Unimplemented stub — this document** |
 

@@ -30,10 +30,13 @@ JOINT="${1:-checkpoints/joint/coord_atom_B32_3M/best.pt}"
 COORD="${2:-checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt}"
 NAME=$(basename "$(dirname "$JOINT")")
 
-# Phase from the checkpoint itself, not from its directory name.
-OBJECTIVE=$(PYTHONPATH=src:src/data:src/data/batching python -c "
-from training.trainer import read_checkpoint
-print(read_checkpoint('$JOINT').get('objective'))")
+# Phase from the checkpoint itself, not from its directory name.  Read with torch
+# alone: the project scripts put src/ on sys.path themselves, and setting
+# PYTHONPATH as a command prefix here would REPLACE the one the PyTorch module
+# exports, hiding numpy and torch (the failure of job 5838624).
+OBJECTIVE=$(python -c "
+import torch
+print(torch.load('$JOINT', map_location='cpu', weights_only=False).get('objective'))")
 case "$OBJECTIVE" in
     joint_coordinate_atom_charge_bond) PHASE_DIR=outputs/phase5 ;;
     joint_coordinate_atom) PHASE_DIR=outputs/phase4 ;;
