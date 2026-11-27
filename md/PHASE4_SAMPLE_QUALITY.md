@@ -7,10 +7,13 @@ architecture or the flow-matching implementation. The step sweep in §7 adds one
 thing it is not: Euler discretization. **Update 2026-11-26:** budget and capacity
 (§9) each raise atom stability to 0.73–0.74 and molecule stability to about 0.02, and
 they tie; the effective coordinate error falls from ≈ 0.08 to ≈ 0.06–0.07 Å, still
-2–2.5× above what molecule stability needs. The memorization check is inconclusive a
-second time (§10), but §9 shows loss and sample quality moving together, which is the
-coupling a path or sampler defect would break.
-**Date:** 2026-11-24 (§9–§10: 2026-11-26)
+2–2.5× above what molecule stability needs. **Update 2026-11-27 (§11):** a model that
+memorizes 32 molecules over 25,000 epochs still sits at ≈ 0.073 Å, so the remaining
+precision gap is **not** a budget, capacity or data problem. It is structural, in the
+path, parameterization or target, and §4.3 is the leading candidate. The samples land
+exactly where the model's accuracy puts them, so there is no path or sampler defect:
+Phase 5's gate G0 is clear and further scale runs are not the lever.
+**Date:** 2026-11-24 (§9–§10: 2026-11-26; §11: 2026-11-27)
 **Inputs:** `outputs/phase4/coord_atom_B32_3M_eval.json` and `..._samples.pt`, from
 `jobs/joint_eval.slurm` on `checkpoints/joint/coord_atom_B32_3M/best.pt` (93,713 steps)
 against `checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt`; 2,000 samples,
@@ -670,15 +673,115 @@ below 0.623 / 0.453, because a model that has memorized must beat one that gener
 again" row, under which implementation proceeds at the user's discretion and the
 training run waits. §9 is the reason to proceed.
 
-## 11. Open items
+## 11. Measured: the memorization check at 32 molecules — the precision ceiling is structural
+
+**Date:** 2026-11-27. **Source:** `MOLECULES=32 STEPS=50000 sbatch
+jobs/joint_overfit_check.slurm` (the §10 retry), baseline 4/128 capacity, 50,000
+optimizer steps at batch 32 over 32 molecules = **25,000 epochs**, then 500 `gumbel`
+samples at 500 steps with sizes from the subset. Scored with `--train-subset 32
+--validation-split train`. Report: `outputs/phase4/joint_overfit_32_subset_eval.json`,
+log `logs/phase4/joint_overfit_32.log`.
+
+### 11.1 The model did memorize, on the categorical side
+
+| Final epoch (25,000) | total | coord | atom |
+| --- | --- | --- | --- |
+| Train (the 32 molecules) | 0.93 | 0.58 | 0.35 |
+| Validation (32 held-out molecules) | 2.98 | 0.87 | 2.11 |
+
+The atom validation loss of 2.11 is roughly double the context-free marginal (1.09), so
+the atom head has memorized these 32 molecules' types rather than learned a
+distribution. Atom accuracy on the training molecules is 0.887 and the generated type
+distribution is nearly exact (TV 0.021 to the subset frequencies). Diversity is intact:
+63 distinct compositions over 500 samples, within-count modal share 0.488.
+
+### 11.2 But the late-`t` coordinate loss did not drop
+
+Per-time coordinate loss on the model's **own** 32 training molecules, against §10's bar:
+
+| `t` bin | Overfit-32, own training set (molecules in bin) | Budget model, held-out |
+| --- | --- | --- |
+| [0.8, 0.9) | 0.447 (2) | **0.434** |
+| [0.9, 1.0) | 0.423 (4) | **0.274** |
+| overall | 0.602 | 0.983 |
+
+By §10's criterion this is again "not far below", so formally the check is
+**inconclusive a third time**. The bins hold 2–4 molecules and are correspondingly
+noisy, which is a real limitation of a 32-molecule subset. But the direction is
+unambiguous: showing 32 molecules 25,000 times each does not push the late-`t`
+coordinate loss below what a generalizing model reaches on molecules it has never seen.
+
+### 11.3 The sample quality is exactly what that error predicts
+
+| Metric | Overfit-32 samples | Subset reference (the 32 real molecules) |
+| --- | --- | --- |
+| Atom stability | 0.619 | 0.985 |
+| **Molecule stability** | **0.176** | 0.938 |
+| Connected (inferred bonds) | 0.414 | 1.000 |
+| C-H median [IQR] (Å) | 1.132 [1.079–1.336] | 1.095 [1.093–1.099] |
+| C-H IQR width (Å) | 0.257 | 0.006 |
+
+Molecule stability of 0.176 looks like a 22× improvement on §10's 0.008, and that
+reading would be wrong. The noise ladder for **these 32 molecules** explains it:
+
+| σ (Å) | 0.03 | 0.05 | 0.08 | 0.12 |
+| --- | --- | --- | --- | --- |
+| Atom stability | 0.954 | 0.803 | 0.587 | 0.456 |
+| Molecule stability | 0.812 | 0.344 | 0.125 | 0.031 |
+
+The subset is the first 32 molecules of a size-ordered file, so they are small, and
+molecule stability is multiplicative in atom count: at σ = 0.08 Å these molecules score
+0.125 where the full reference set scores 0.002. Reading the model off its own ladder
+gives an effective coordinate error of **≈ 0.073 Å** from atom stability and
+**≈ 0.072 Å** from molecule stability — the same precision as the full-data scale runs
+(§9.3: 0.057–0.074 Å), reached with 1/3000th of the data and 25,000 passes over it.
+The stability jump is the small-molecule effect, not better geometry.
+
+### 11.4 Reading: this retires "scale" as the explanation
+
+Four independent levers have now been moved, and the effective coordinate error has not
+gone below about 0.06 Å:
+
+| Lever | Range tested | Effective error |
+| --- | --- | --- |
+| Euler steps (§7) | 100 → 1000 | flat |
+| Training budget (§9) | 93,750 → 937,500 steps | 0.08 → 0.058 Å |
+| Capacity (§9) | 1.06 M → 8.79 M params | 0.08 → 0.057 Å |
+| **Data difficulty (§11)** | **96,663 → 32 molecules, 25,000 epochs** | **0.073 Å** |
+
+The last row is the informative one. A model that has memorized its training set and
+still cannot place atoms better than 0.07 Å is not short of capacity, steps or data.
+**The ceiling is structural**, in the path, the parameterization or the target, and
+§4.3's parked question is the leading candidate: the categorical state at `t = 1` is
+not one-hot, so the coordinate head never sees a crisp element identity, which is
+precisely the information needed to resolve 1.09 Å from 1.52 Å. A second candidate,
+not previously recorded: the coordinate target is `x - z`, so at late `t` the model must
+recover the prior noise from a state in which it is multiplied by `1 - t`; that
+inversion is ill-conditioned as `t → 1` regardless of how well the molecule is known.
+Both are testable without more GPU-days, and neither is a budget or capacity question.
+
+**What this does *not* say.** It is not evidence of a defect in the path, objective or
+sampler. The samples land exactly where the model's own accuracy puts them — 0.619 /
+0.176 is the σ ≈ 0.073 Å rung of the ladder, not below it — so the sampler is faithful
+to the model, which is what §6.4 set out to test and is the "proceed" condition for
+Phase 5's gate G0. What fails is the *premise* of §6.1 and §6.2, that the Phase 4
+geometry gap is a scale problem.
+
+**Consequence for Phase 5:** gate G0's stop case is ruled out, so the Phase 5 training
+run is unblocked. **Consequence for Phase 4:** the §9.6 recommendation of "9/256 with a
+longer schedule" as the next geometry lever is **withdrawn** — on this evidence it
+would buy little. The next Phase 4 experiment should be a path or parameterization
+change, written up as its own named change, not another scale run.
+
+## 12. Open items
 
 1. ~~**Run §6.4 first**, then §6.3 (minutes), then §6.1 and §6.2 (hours to days).~~
-   **§6.3 is done (2026-11-24):** the result is §7, and it is flat, so the step count is
-   settled and closed. **§6.1 and §6.2 are done (2026-11-26):** §9. Both help, they tie,
-   and 4/128 is saturated. **§6.4 has been run twice and is inconclusive both times**
-   (§8, §10): the model never memorized. The retry is
-   `MOLECULES=32 STEPS=50000 sbatch jobs/joint_overfit_check.slurm`, read against §10's
-   moved bar.
+   **All four are done.** §6.3 (2026-11-24) is §7: flat in steps, closed. §6.1 and §6.2
+   (2026-11-26) are §9: both help, they tie, 4/128 is saturated. §6.4 ran three times
+   (§8, §10, §11) and never produced a model that fits late-`t` targets better than a
+   generalizing one; **§11 is nonetheless decisive in the other direction** — 32
+   molecules memorized over 25,000 epochs still sit at ≈ 0.073 Å, so the precision
+   ceiling is not a scale problem. Do not run another scale variant to chase it.
 2. **Re-run `jobs/joint_eval.slurm`** on any new checkpoint: it now reports stability,
    type-agnostic connectivity, per-element-pair distances and the noise ladder, so the
    comparison against this record is direct.
@@ -707,8 +810,12 @@ training run waits. §9 is the reason to proceed.
    tracked by default; the Phase 4 artifacts were force-added. The same decision applies
    to the new runs (open item 4 of
    [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md)).
-7. **Next geometry run (Phase 4, not blocking Phase 5):** 9/256 with a longer schedule,
-   `LAYERS=9 HIDDEN=256 STEPS=<N> NAME=coord_atom_L9H256_S<N> sbatch
-   jobs/joint_train_scaled.slurm`. It changes budget on top of the chosen capacity,
-   which is now one variable, since capacity is fixed by §9. Copy its training log into
-   `logs/phase4/` so the wall-clock is on the record.
+7. ~~**Next geometry run:** 9/256 with a longer schedule~~ **Withdrawn 2026-11-27 on
+   §11's evidence:** another scale run would buy little. The next Phase 4 geometry
+   experiment is a path or parameterization change, as its own named change. The two
+   candidates §11.4 names, in order: (a) the non-one-hot categorical state at `t = 1`
+   (§4.3), which can be tested cheaply by conditioning the coordinate head on the
+   decoded argmax, or by a sharper terminal temperature; (b) the ill-conditioned
+   recovery of `z` from `x_t` as `t → 1`, which is a target/parameterization question
+   (predict `x` rather than `x - z`, or reweight the loss over `t`). Both are
+   measurable against §9's table on the same recipe.

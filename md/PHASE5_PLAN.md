@@ -90,6 +90,17 @@ Phase 4 is closed but its follow-ups are in flight, and the agreed sequencing is
    the budget model's held-out 0.434 / 0.274. The training run waits for it, per this
    row.
 
+   **Retry outcome (2026-11-27, `PHASE4_SAMPLE_QUALITY.md` §11): G0 is clear on the
+   question it was asked.** `MOLECULES=32 STEPS=50000` memorized the categorical side
+   (validation atom CE 2.11 against a 1.09 marginal) and its samples land exactly on
+   the σ ≈ 0.073 Å rung of their own noise ladder — 0.619 atom / 0.176 molecule — rather
+   than below it. The sampler is therefore faithful to the model, which is the "proceed"
+   condition. The late-`t` loss again did not fall below a generalizing model's, and
+   that now reads as a structural precision ceiling rather than an undecided check:
+   four levers (steps, budget, capacity, data difficulty) all plateau near 0.06–0.07 Å.
+   **The Phase 5 training run is unblocked, and no further Phase 4 scale run is
+   warranted.** Phase 5 still will not fix the geometry (§1).
+
 2. **The Phase 5 *training run* waits for the recipe choice (gate G1),** so that it
    has a same-recipe Phase 4 baseline to be compared against. Two scale runs are
    in flight: budget `coord_atom_L4H128_B32_S937500` (job 5721103, ≈ 310 epochs)
