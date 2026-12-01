@@ -31,7 +31,7 @@ from torch.optim.lr_scheduler import LambdaLR
 try:
     from ..flows.categorical.gumbel_flow import GumbelPathConfig
     from ..flows.coordinate_flow import CoordinatePathConfig
-    from .losses import LossWeights
+    from .losses import LossTimeWeighting, LossWeights
     from .objectives import (
         CoordinateObjective,
         JointCoordinateAtomObjective,
@@ -42,7 +42,7 @@ try:
 except ImportError:  # Support the project's historical top-level import layout.
     from flows.categorical.gumbel_flow import GumbelPathConfig
     from flows.coordinate_flow import CoordinatePathConfig
-    from training.losses import LossWeights
+    from training.losses import LossTimeWeighting, LossWeights
     from training.objectives import (
         CoordinateObjective,
         JointCoordinateAtomObjective,
@@ -363,14 +363,27 @@ def _model_config(model: nn.Module) -> dict[str, Any]:
     return dict(vars(config))
 
 
+# Configuration keys an objective publishes only when the option is on.  The
+# loop over the current metadata cannot see such a key when the resuming run
+# has the option off, so these are also compared from the checkpoint's side.
+_OPTIONAL_OBJECTIVE_KEYS = ("loss_time_weighting",)
+
+
 def _check_resume_objective(checkpoint: Mapping[str, Any], objective: TrainingObjective) -> None:
     """Refuse to resume a run under a different objective or path configuration."""
-    for key, value in objective.metadata().items():
+    metadata = objective.metadata()
+    for key, value in metadata.items():
         if key in ("loss_reduction", "time_sampling", "rng_streams", "model_inputs", "categorical_inputs"):
             continue  # descriptive text, not configuration
         if checkpoint.get(key) != value:
             raise ValueError(
                 f"cannot resume: checkpoint {key}={checkpoint.get(key)!r} differs from this run's {value!r}"
+            )
+    for key in _OPTIONAL_OBJECTIVE_KEYS:
+        if checkpoint.get(key) != metadata.get(key):
+            raise ValueError(
+                f"cannot resume: checkpoint {key}={checkpoint.get(key)!r} differs from this run's "
+                f"{metadata.get(key)!r}"
             )
 
 
@@ -969,15 +982,17 @@ def fit_joint_flow(
     *,
     gumbel_config: GumbelPathConfig | None = None,
     loss_weights: LossWeights | None = None,
+    time_weighting: LossTimeWeighting | None = None,
     **kwargs: Any,
 ) -> list[dict[str, Any]]:
     """Phase 4: joint coordinate and atom-type flow matching (see :func:`fit`).
 
     The coordinate path uses ``config.sigma_coord``; ``gumbel_config`` and
-    ``loss_weights`` are stored in every checkpoint.
+    ``loss_weights`` are stored in every checkpoint, and ``time_weighting``
+    is stored too whenever it is enabled.
     """
     objective = JointCoordinateAtomObjective(
-        CoordinatePathConfig(sigma_coord=config.sigma_coord), gumbel_config, loss_weights
+        CoordinatePathConfig(sigma_coord=config.sigma_coord), gumbel_config, loss_weights, time_weighting
     )
     return fit(model, train_loader, validation_loader, config, objective, **kwargs)
 
@@ -990,6 +1005,7 @@ def fit_molecular_flow(
     *,
     gumbel_config: GumbelPathConfig | None = None,
     loss_weights: LossWeights | None = None,
+    time_weighting: LossTimeWeighting | None = None,
     **kwargs: Any,
 ) -> list[dict[str, Any]]:
     """Phase 5: coordinates, atom types, formal charges and bonds (see :func:`fit`).
@@ -999,7 +1015,7 @@ def fit_molecular_flow(
     ``loss_terms`` and RNG streams differ, so start a fresh directory.
     """
     objective = JointMolecularObjective(
-        CoordinatePathConfig(sigma_coord=config.sigma_coord), gumbel_config, loss_weights
+        CoordinatePathConfig(sigma_coord=config.sigma_coord), gumbel_config, loss_weights, time_weighting
     )
     return fit(model, train_loader, validation_loader, config, objective, **kwargs)
 

@@ -66,7 +66,7 @@ from models.molecular_generator import EGNNConfig, MolecularGenerator  # noqa: E
 from qm9_bucket_sampler import BucketBatchSampler  # noqa: E402
 from qm9_data_loader import DEFAULT_QM9_DATA_DIR, load_qm9_split  # noqa: E402
 from qm9_preprocessing import preprocess_molecule  # noqa: E402
-from training.losses import LossWeights  # noqa: E402
+from training.losses import COORD_FRAMES, TIME_WEIGHTINGS, LossTimeWeighting, LossWeights  # noqa: E402
 from training.trainer import TrainingConfig, fit_joint_flow, fit_molecular_flow, seed_everything  # noqa: E402
 
 
@@ -98,6 +98,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--atom-weight", type=float, default=1.0)
     parser.add_argument("--charge-weight", type=float, default=1.0, help="Phase 5 only (--fields all)")
     parser.add_argument("--bond-weight", type=float, default=1.0, help="Phase 5 only (--fields all)")
+    parser.add_argument("--time-weighting", choices=TIME_WEIGHTINGS, default="none",
+                        help="per-molecule loss weight w(t); 'flowmol' is the released Fisher-Flow QM9 "
+                             "objective, clamp(t/(1-t), 0.05, 1.5)")
+    parser.add_argument("--time-weighting-coord-frame", choices=COORD_FRAMES,
+                        help="with --time-weighting flowmol: 'endpoint' (default) weights the coordinate "
+                             "velocity MSE by (1-t)^2 w(t), upstream's endpoint term exactly; 'velocity' "
+                             "weights it by w(t)")
     # hardware configuration
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     # Reproducibility and resuming
@@ -222,6 +229,13 @@ def main() -> None:
         raise ValueError("--charge-weight/--bond-weight need --fields all")
     loss_weights = LossWeights(coord=args.coord_weight, atom=args.atom_weight,
                                charge=args.charge_weight, bond=args.bond_weight)
+    if args.time_weighting == "none" and args.time_weighting_coord_frame is not None:
+        raise ValueError("--time-weighting-coord-frame needs --time-weighting flowmol")
+    time_weighting = LossTimeWeighting(
+        kind=args.time_weighting,
+        **({"coord_frame": args.time_weighting_coord_frame} if args.time_weighting_coord_frame else {}),
+    )
+    print(f"Loss weights: {loss_weights.to_dict()}; time weighting: {time_weighting.to_dict()}", flush=True)
 
     seed_everything(args.seed)
 
@@ -296,6 +310,7 @@ def main() -> None:
         config,
         gumbel_config=gumbel_config,
         loss_weights=loss_weights,
+        time_weighting=time_weighting,
         device=args.device,
         checkpoint_dir=args.checkpoint_dir,
         resume_from=args.resume_from,

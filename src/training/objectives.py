@@ -17,6 +17,11 @@ for, and it describes itself for the checkpoint manifest.
   Eq. 11 / MSE terms.  Charges and bonds draw from their own
   ``charge_gumbel`` and ``bond_gumbel`` streams, so the coordinate and atom
   draws are bitwise identical to Phase 4's at the same seeds.
+
+Both joint objectives accept an optional :class:`training.losses.LossTimeWeighting`.
+It is off by default.  When it is on, it reweights ``total`` per molecule by
+its time and records ``loss_time_weighting`` in the checkpoint.  The reported
+per-term values stay unweighted.
 """
 
 from __future__ import annotations
@@ -34,10 +39,13 @@ try:
     from ..models.molecular_generator import ModelState
     from .losses import (
         LossReport,
+        LossTimeWeighting,
         LossWeights,
-        categorical_cross_entropy,
         combine_losses,
         coordinate_velocity_loss,
+        per_molecule_coordinate_velocity_loss,
+        per_molecule_cross_entropy,
+        reduce_terms,
     )
 except ImportError:  # Support the project's historical top-level import layout.
     from flows.categorical.gumbel_flow import GumbelPathConfig
@@ -46,10 +54,13 @@ except ImportError:  # Support the project's historical top-level import layout.
     from models.molecular_generator import ModelState
     from training.losses import (
         LossReport,
+        LossTimeWeighting,
         LossWeights,
-        categorical_cross_entropy,
         combine_losses,
         coordinate_velocity_loss,
+        per_molecule_coordinate_velocity_loss,
+        per_molecule_cross_entropy,
+        reduce_terms,
     )
 
 
@@ -58,6 +69,22 @@ LOSS_REDUCTION = (
     "three squared components per atom first), then equal-weight mean over molecules "
     "with at least one valid entry; epoch values are molecule-weighted means of batch values"
 )
+
+
+def _time_weighting_metadata(weighting: LossTimeWeighting, reduction: str) -> dict[str, Any]:
+    """Metadata for an enabled time weighting; nothing at all when it is off.
+
+    Publishing no key in the default case keeps every existing checkpoint's
+    metadata, and therefore its resume check, exactly as before.
+    """
+    if not weighting.enabled:
+        return {"loss_reduction": reduction}
+    return {
+        "loss_reduction": reduction + "; total only: each molecule's term is multiplied by its "
+                          "loss_time_weighting w(t) before the mean over molecules (not renormalized); "
+                          "reported per-term values stay unweighted",
+        "loss_time_weighting": weighting.to_dict(),
+    }
 
 
 # --------------------------------------------
@@ -251,9 +278,11 @@ class JointCoordinateAtomObjective:
         coordinate_config: CoordinatePathConfig | None = None,
         gumbel_config: GumbelPathConfig | None = None,
         weights: LossWeights | None = None,
+        time_weighting: LossTimeWeighting | None = None,
     ):
         self.path = JointCoordinateAtomPath(coordinate_config, gumbel_config)
         self.weights = weights or LossWeights()
+        self.time_weighting = time_weighting or LossTimeWeighting()
 
     @property
     def gumbel_config(self) -> GumbelPathConfig:
@@ -283,12 +312,18 @@ class JointCoordinateAtomObjective:
         logits = _prediction_field(
             prediction, "atom_logits", (*batch.atom_mask.shape, self.path.atom_classes)
         )
-        coord = coordinate_velocity_loss(velocity, noisy.coord_target, batch.atom_mask)
-        atom = categorical_cross_entropy(logits, noisy.atom_labels, mask=batch.atom_mask)
+        terms, objective_terms = reduce_terms(
+            {
+                "coord": per_molecule_coordinate_velocity_loss(velocity, noisy.coord_target, batch.atom_mask),
+                "atom": per_molecule_cross_entropy(logits, noisy.atom_labels, mask=batch.atom_mask),
+            },
+            noisy.time,
+            self.time_weighting,
+        )
         return combine_losses(
             self.weights,
-            coord=coord,
-            atom=atom,
+            **terms,
+            objective_terms=objective_terms,
             molecules=batch.size,
             valid_atoms=int(batch.atom_mask.sum()),
         )
@@ -298,7 +333,7 @@ class JointCoordinateAtomObjective:
             "coordinate_path_config": asdict(self.path.coordinate_config),
             "gumbel_path_config": self.gumbel_config.to_dict(),
             "loss_weights": self.weights.to_dict(),
-            "loss_reduction": LOSS_REDUCTION,
+            **_time_weighting_metadata(self.time_weighting, LOSS_REDUCTION),
             "objective": self.name,
             "loss_terms": list(self.terms),
             "time_sampling": "t ~ Uniform[0,1] per molecule, shared by coordinates and atom types, "
@@ -337,9 +372,11 @@ class JointMolecularObjective:
         coordinate_config: CoordinatePathConfig | None = None,
         gumbel_config: GumbelPathConfig | None = None,
         weights: LossWeights | None = None,
+        time_weighting: LossTimeWeighting | None = None,
     ):
         self.path = JointMolecularPath(coordinate_config, gumbel_config)
         self.weights = weights or LossWeights()
+        self.time_weighting = time_weighting or LossTimeWeighting()
 
     @property
     def gumbel_config(self) -> GumbelPathConfig:
@@ -406,16 +443,20 @@ class JointMolecularObjective:
         if not torch.allclose(bond_logits, bond_logits.transpose(1, 2)):
             raise ValueError("bond logits must be symmetric across atom pairs")
         upper = noisy.upper_mask
-        coord = coordinate_velocity_loss(velocity, noisy.coord_target, mask)
-        atom = categorical_cross_entropy(atom_logits, noisy.atom_labels, mask=mask)
-        charge = categorical_cross_entropy(charge_logits, noisy.charge_labels, mask=mask)
-        bond = categorical_cross_entropy(bond_logits, noisy.bond_labels, mask=upper)
+        terms, objective_terms = reduce_terms(
+            {
+                "coord": per_molecule_coordinate_velocity_loss(velocity, noisy.coord_target, mask),
+                "atom": per_molecule_cross_entropy(atom_logits, noisy.atom_labels, mask=mask),
+                "charge": per_molecule_cross_entropy(charge_logits, noisy.charge_labels, mask=mask),
+                "bond": per_molecule_cross_entropy(bond_logits, noisy.bond_labels, mask=upper),
+            },
+            noisy.time,
+            self.time_weighting,
+        )
         return combine_losses(
             self.weights,
-            coord=coord,
-            atom=atom,
-            charge=charge,
-            bond=bond,
+            **terms,
+            objective_terms=objective_terms,
             molecules=batch.size,
             valid_atoms=int(mask.sum()),
             valid_pairs=int(upper.sum()),
@@ -426,7 +467,10 @@ class JointMolecularObjective:
             "coordinate_path_config": asdict(self.path.coordinate_config),
             "gumbel_path_config": self.gumbel_config.to_dict(),
             "loss_weights": self.weights.to_dict(),
-            "loss_reduction": LOSS_REDUCTION + "; bonds: canonical upper-triangle pairs i < j, each counted once",
+            **_time_weighting_metadata(
+                self.time_weighting,
+                LOSS_REDUCTION + "; bonds: canonical upper-triangle pairs i < j, each counted once",
+            ),
             "objective": self.name,
             "loss_terms": list(self.terms),
             "time_sampling": "t ~ Uniform[0,1] per molecule, shared by all four fields, "

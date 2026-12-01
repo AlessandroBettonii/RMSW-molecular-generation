@@ -27,6 +27,8 @@ The toy problems of §22.4 were **run, not merely specified**, before any cluste
 
 The endpoint parameterization is also the only one that costs nothing: it reuses the existing clean-class logit heads, the existing cross-entropy and its reduction, so it changes exactly one thing against the Phase 4 baseline. **The parameterization that makes the comparison clean is the one the toys say is biased.** §10.3 sets out the pre-committed run order that resolves this without choosing blind, and §22.5 fixes the decision rule in advance. Two further measured facts drive much of the plan below: the clean class becomes a **deterministic function of the state at `t = 1/2`** (§14.1), so both loss floors are exactly zero above it; and the per-field cross-entropy floors differ between the paths (`0.2677` against `0.5577`), so **a raw cross-path cross-entropy comparison is invalid** (§22.2, invariant I14).
 
+*Decided 2026-12-01 (user):* the implementation trains the **categorical fields** with the **endpoint** parameterization (b). Fisher-Flow applies to the categorical fields only, namely atom types, charges and bonds. The coordinates keep the project's continuous flow matching unchanged: the linear Gaussian interpolant, the velocity target, the same coordinate head and the same EGNN. Coordinate treatment, including the coordinate loss weight and any time weighting, must be **identical in the Fisher and Gumbel arms**, so that the comparison isolates the categorical path (§10.4, §26 item 15). **Settled 2026-12-01 (user): §26 item 15 (c).** Fisher runs use Phase 5's loss settings: all weights `1.0` and no time weighting. Phase 5 is therefore the direct paired baseline. **Run 1 is four-field** (§26 item 13 (b)), specified in §17.4. The velocity parameterization (a) is not implemented in this round and is no longer pre-committed as run 2 (§10.3). The toy evidence above stays on the record, so an endpoint plateau is the expected result and not a verdict on the path.
+
 This is **not a numbered project phase.** Phases 1-6 are defined in the master plan and Fisher-Flow is not one of them; it is an alternative path that is developed against the already-closed Phase 4 model and gated separately (§25). Its stages deliberately mirror the Gumbel path's own history: verify the path on synthetic distributions first, then train the joint coordinate + atom-type model, and only extend to charges and bonds once Phase 5 exists for the Gumbel path, so the two paths are always compared at equal field coverage.
 
 ### 1.2 Status after Phase 5 (2026-11-27)
@@ -71,17 +73,17 @@ In scope:
 1. The Fisher-Rao / sphere-map geometry kernel, implemented beside `src/flows/categorical/base.py`.
 2. The Fisher-Flow conditional path, source distribution, training target and sampler for one categorical field, on `[..., K]` tensors with a boolean mask, so atom types, charges and canonical bond pairs share one implementation exactly as the Gumbel path does.
 3. The paper's **endpoint parameterization** (Appendix F.6, Eq. 28) as the first implementation, because it reuses this project's existing clean-class logit heads and cross-entropy loss unchanged, and because it is the parameterization the paper's own *de novo* molecule experiment used.
-4. The paper's **velocity-regression parameterization** (Eq. 7, Algorithm 1) as a declared, separately gated extension, since it requires a model output the current heads do not produce.
+4. The paper's **velocity-regression parameterization** (Eq. 7, Algorithm 1) as a declared, separately gated extension, since it requires a model output the current heads do not produce. **Not implemented in this round** (decided 2026-12-01, §10.3): starting it needs a new decision.
 5. Riemannian optimal-transport coupling (§3.4 of the paper) as an optional, off-by-default stage.
 6. A paired comparison protocol against the Phase 4 Gumbel baseline, with a decision rule fixed in advance (§22).
 
 Not in scope, and not to be added silently:
 
-- Any change to the coordinate path, its prior, or its target velocity.
+- Any change to the coordinate path, its prior, or its target velocity. Coordinates use continuous flow matching in both arms. *Added 2026-12-01 (user):* the comparison is on the categorical path only, so the coordinate loss weight and time weighting must also equal the paired Gumbel arm's.
 - Any change to the EGNN architecture, except the single new head required by the velocity parameterization, and only once that extension is explicitly started.
 - The paper's language-modelling masked-path variant (§4.5), its `e`-geodesic alternatives (Appendix E.2), or property-conditional generation.
 - Replacing the Gumbel path. Both paths stay in the tree and both stay selectable; the default changes only on the measured grounds of §22.
-- Charges and bonds, whose categorical fields are specified in [`PHASE5_PLAN.md`](PHASE5_PLAN.md).
+- ~~Charges and bonds, whose categorical fields are specified in [`PHASE5_PLAN.md`](PHASE5_PLAN.md).~~ *In scope since 2026-12-01:* run 1 is four-field (§17.4). The fields' data, labels and heads remain as [`PHASE5_PLAN.md`](PHASE5_PLAN.md) specifies them. Only their categorical path changes.
 
 ## 3. What this can and cannot fix
 
@@ -422,23 +424,60 @@ The bias has a measured mechanism, and it is confined to the first half of the t
 
 1. **Run 1 is (b)**, with the toy evidence above already on the record, so a poor result is not read as a verdict on the path.
 2. **Before run 1 consumes GPU time**, run the inference-field ablation on a single checkpoint (§23.2): it is free, needs no retraining, and tests the toy finding at molecule scale.
-3. **Run 2 is (a)** if run 1 plateaus as the toys predict. Report it against both the Gumbel baseline and run 1, and label it as a **two-variable** change (path *and* objective), not a one-variable comparison.
+3. ~~**Run 2 is (a)** if run 1 plateaus as the toys predict. Report it against both the Gumbel baseline and run 1, and label it as a **two-variable** change (path *and* objective), not a one-variable comparison.~~ *Superseded 2026-12-01, below.*
 
 Do not collapse this into "implement (b) and see": the toys already decided the quality question once, and the plan's value is that the decision rule was written before the run.
+
+**Decision, 2026-12-01 (user): the implementation's training method is the endpoint parameterization (b).**
+- The model is trained exactly as the Gumbel baselines are trained: clean-class logits from the existing heads, `categorical_cross_entropy` with the existing reduction. Only the path (§7), the prior (§9) and the sampler update (Eq. 28, §12) differ. Of the two parameterizations, this is the one whose objective is identical to the Gumbel path's.
+- Items 1 and 2 above stand. The inference-field ablation (`mixture_logs`, §12.2) needs no retraining, so it stays available as the in-scope remedy if Eq. 28 plateaus.
+- (a) is not implemented and is not run 2. `FisherPathConfig` rejects `parameterization="velocity"` until (a) is started by a new, recorded decision. If that happens, item 3's reporting rule applies unchanged: a two-variable change, reported against both the Gumbel baseline and the endpoint run.
+- The cost of this choice is on the record: R1 and the §22.4 toys predict a plateau (T2 `0.1520`, worse than Gumbel's `0.117`). The predicted bias sits in `t < 1/2` (§10.3 above), so the per-`t` diagnostics of §23.1 are where to read it.
 
 *Field coverage (added 2026-11-27):* this order is about the parameterization, and it is unchanged. Which fields run 1 covers is a separate decision, §26 item 13.
 
 
-| | **(b) endpoint — run 1** | **(a) velocity — run 2** |
+| | **(b) endpoint — implemented (decided 2026-12-01)** | **(a) velocity — deferred, not implemented** |
 | --- | --- | --- |
 | Model output used | existing `atom_logits`; `x_hat_1 = sqrt(softmax(logits))` | **new** `[...,K]` ambient tangent vector |
 | New model code | **none** | `TangentVectorHead` + an `EGNNConfig` flag + a `ModelPrediction` field |
 | New loss code | **none** — `categorical_cross_entropy` used verbatim | masked Riemannian MSE in the tangent space |
 | Training-time field evaluation | **never** | at `t ~ U[0,1]`, i.e. arbitrarily close to 1, so it needs §7.3's explicit form **and** a declared `t_max` |
-| Comparability to Phase 4 | **the per-field atom CE is the identical scalar**, same reduction, same weights: directly paired | a different loss in different units; not comparable to Phase 4's CE at all |
+| Comparability to Phase 4 | **the per-field atom CE is the identical scalar**, with the same reduction. ~~*Amended 2026-12-01:* the loss weights and time weighting now differ from the existing Gumbel baselines (§10.4), so a clean pairing needs a matched Gumbel run (§26 item 15)~~ *Settled 2026-12-01, item 15 (c):* the loss weights (`1.0`) and time weighting (none) equal Phase 5's, so all four terms are the identical scalars. They are still not comparable as quality measures (I14) | a different loss in different units; not comparable to Phase 4's CE at all |
 | Extra parameters at `h=128`, `K=5` | 0 | ~17 k (0.4% of the 4/128 model) |
 
 **The hazard, stated explicitly:** (a) and (b) are **not trained by the same loss**. (a) minimizes a squared tangent-vector error in units of `rad^2` (or `4 rad^2` in Fisher-Rao units, §4.3); (b) minimizes nats. Their curves, floors and scales are incommensurable. Cross-parameterization comparison must be made **only** on generative metrics at a fixed network, budget, seed set and evaluation code — never on loss values, and never with one parameterization's loss as the other's early-stopping criterion.
+
+### 10.4 Loss weights and time weighting, taken from the released code (decided 2026-12-01)
+
+The paper reports neither setting. The released QM9 configuration sets both: `olsdavis/fisher-flow@8102f85`, `configs/experiment/qm_clean_sfm.yaml`, which is the run the README names. Fisher runs use them **as is**.
+
+*Constraint added 2026-12-01 (user):* the Fisher and Gumbel paths are compared on the categorical variables only, with the same EGNN and the same continuous coordinate flow matching. These settings touch the coordinate term, since `coord = 3.0` and `w(t)` apply to it. They are therefore **shared run settings, not part of the Fisher method**: whatever values are chosen, both arms of a comparison use exactly the same ones. §26 item 15 decides how.
+
+**Settled 2026-12-01 (user), §26 item 15 (c): Fisher runs do *not* use these values.** They use Phase 5's settings: `LossWeights` all `1.0` and `LossTimeWeighting(kind="none")`. The table above stays as the provenance record of upstream's configuration. `--time-weighting flowmol` remains in the code, off by default, and is unused by the comparison. Items 1-4 below apply only if a later, separately decided run turns it on in both arms.
+
+| Setting | Upstream value | Where it lives here |
+| --- | --- | --- |
+| Loss weights | `x 3.0, a 0.4, c 1.0, e 2.0` | `LossWeights(coord=3.0, atom=0.4, charge=1.0, bond=2.0)`; `--coord-weight 3 --atom-weight 0.4 --charge-weight 1 --bond-weight 2` |
+| Time weighting | `time_weighted_loss: true`: each element's loss times its molecule's `clamp(alpha_t/(1-alpha_t), 0.05, 1.5)` (`InterpolantScheduler.loss_weights`, linear schedule `alpha_t = t`), on every term | `LossTimeWeighting(kind="flowmol")`; `--time-weighting flowmol`. Implemented 2026-12-01 in `src/training/losses.py` |
+
+Four consequences to read with these settings:
+
+1. **The coordinate term needs a frame.**
+   - Upstream regresses the clean endpoint; this project regresses the velocity. Under `x_t = (1-t) z + t x`, the two errors satisfy `x1_hat - x1 = (1-t)(v_hat - v)` exactly.
+   - `coord_frame="endpoint"` (the default) multiplies the per-molecule velocity MSE by `(1-t)^2 w(t)`, which is upstream's coordinate term exactly.
+   - `"velocity"` applies `w(t)` to the velocity MSE as it stands.
+   - The endpoint frame cuts the late-`t` coordinate weight sharply: `0.015` at `t = 0.9`, against `1.5` in the velocity frame. Late-`t` coordinate precision is this project's documented bottleneck (§3).
+   - **Not part of the Fisher method (corrected 2026-12-01).** The frame only reweights the coordinate flow matching loss. The coordinates still use continuous flow matching, with the same velocity target and head, in either frame. It is a shared setting that must be identical in both arms, and it only exists if `flowmol` weighting is used at all (§26 item 15). For reference, the effective coordinate weight in the `endpoint` frame is `(1-t)^2 w(t)`. That equals `t(1-t)` up to `t = 0.6`, peaking at `0.25` at `t = 1/2`, and `1.5 (1-t)^2` above it. This moves the coordinate objective toward mid `t` and away from `[0.9, 1)`, where Phase 5's residual sits (`PHASE5_PLAN.md` §16.2).
+2. **Only `total` is weighted.**
+   - `LossReport`'s per-term values stay the unweighted per-molecule means, so I13 and I14 read exactly as before.
+   - `total` is the time-weighted objective and no longer equals the weighted sum of the reported terms.
+   - Checkpoint selection on validation `total` therefore selects on the time-weighted objective, as upstream does.
+   - Upstream's own reduction is per element; the project keeps per molecule, then `mean_b w(t_b) L_b`, not renormalized by the weights.
+3. **It puts 79% of the loss weight on `t > 1/2`**, where §14.1 shows the Fisher cross-entropy floor is exactly zero. That runs opposite to the biased-`t` ablation of §23.2 item 5 and sharpens R15. The per-`t`-bin diagnostics of §23.1 are the way to read it.
+4. **It breaks the one-variable pairing** against the existing Gumbel baselines, which used weights `1.0` and no time weighting (§22.2). See §26 item 15.
+
+The option is path-agnostic, and it is already available on both Gumbel objectives (`JointCoordinateAtomObjective`, `JointMolecularObjective`). It is off by default; when off, the existing objectives, metadata and checkpoints are bitwise unchanged, which a test asserts. When it is on, a checkpoint records `loss_time_weighting`, and a resume that would switch it, in either direction or between frames, is refused by name.
 
 ## 11. Riemannian optimal-transport coupling — optional, off by default
 
@@ -580,9 +619,9 @@ One frozen, validated, serializable config, nested in the model/run configuratio
 | `network_input` | `"simplex"` | **[adaptation]**, §6.4, forced by `atom_feature_dim == atom_classes` |
 | `smoothing_eps` | `1e-3` | **[adaptation]**, §8; `0.0` is literal Algorithm 1 |
 | `prior` | `"uniform_orthant"` | §3.5, `p_0 = U(S^d_+)` = `Dirichlet(1/2)` |
-| `parameterization` | `"endpoint"` | F.6 Eq. 28; `"velocity"` is Eq. 7 / Algorithm 1 |
+| `parameterization` | `"endpoint"` | F.6 Eq. 28. **Decided 2026-12-01 (§10.3).** `__post_init__` rejects `"velocity"` (Eq. 7 / Algorithm 1) until (a) is started by a recorded decision |
 | `endpoint_loss` | `"cross_entropy"` | **[adaptation]**, §10.2 |
-| `training_target` | `"xdot_explicit"` | Algorithm 1 line 7; `"log_over_one_minus_t"` is Eq. 7 |
+| `training_target` | `"xdot_explicit"` | Algorithm 1 line 7; `"log_over_one_minus_t"` is Eq. 7. **Inactive under the endpoint method**: no training loss uses it. It is kept for the conditional-field tests (§20.1) and for (a) |
 | `schedule` | `"identity"` | Eq. 28 with `kappa(t) = t`; `"cosine"` per §4.4's remark |
 | `coefficient_clamp` | `1.0` | **[adaptation]**, §12.1 |
 | `inference_field` | `"eq28"` | paper-faithful; `"mixture_logs"` is the §12.2 variant |
@@ -869,7 +908,157 @@ class _CategoricalStepper(Protocol):                  # module-private, src/flow
 | `scripts/verify_gumbel_phase3.py` | **Do not modify.** It produces the Phase 3 record cited by [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md). Add a sibling `scripts/verify_fisher_flow.py` reusing the same `SINGLE_LAW`, correlated joint table and step counts so the two paths' synthetic numbers are directly comparable |
 | `src/evaluation/` | **No change at all** (§16.1) |
 
+### 17.4 Four fields: atom types, charges and bonds (run 1, decided 2026-12-01)
+
+§17.1-17.3 were written for a coordinate + atom run. Run 1 is four-field against Phase 5 (§26 items 13 (b) and 15 (c)), so this section specifies the four-field version. **Where it differs from §17.1-17.3, §18-§21 or §25, this section governs.** The coordinate + atom classes of §17.2-17.3 become optional: they are worth building only if a coordinate + atom Fisher run is ever wanted against Phase 4 9/256.
+
+#### 17.4.1 What differs from Phase 5, exhaustively
+
+The comparison isolates the categorical path. Everything below is **identical** to the Phase 5 run `checkpoints/joint/full_L9H256_B32_S93750`, which was launched as `sbatch jobs/joint_train_full.slurm` with no overrides:
+
+| Held identical | Value / source |
+| --- | --- |
+| Model | `MolecularGenerator(EGNNConfig(max_atoms=..., num_layers=9, hidden_dim=256))`: same heads (`coord_velocity`, `atom_logits`, `charge_logits`, symmetrized `bond_logits`), same parameter count. **No new head and no new `EGNNConfig` field**, since the endpoint method uses the existing logits (§10.3) |
+| Model input layout | `joint_model_state(coords_t, atom_features_t, ..., charge_features_t=..., bond_features_t=...)`: a `[B,N,5]` / `[B,N,3]` / `[B,N,N,5]` row-stochastic state per field. Under Fisher it is `p = x_t^2` per field (§6.4) |
+| Coordinate path | `CoordinateFlow`, `sigma_coord = 1.0`, the linear Gaussian interpolant, the velocity target `x - z`, centering. **Continuous flow matching, untouched** |
+| Loss | `per_molecule_coordinate_velocity_loss` + three `per_molecule_cross_entropy` terms, with bonds reduced over the canonical upper triangle `i < j`, through `reduce_terms` / `combine_losses`; `LossWeights` all `1.0`; `LossTimeWeighting(kind="none")`; no class weighting (`PHASE5_PLAN.md` §7) |
+| Optimisation | AdamW, LR `1e-4`, 5 % warmup then cosine to `1e-6`, batch 32, `STEPS = 93,750`, the same bucket sizes and `drop_last`, and checkpoint selection on fixed-draw validation `total` |
+| Seeds | root seed `0` and therefore the same data order (`+211`), augmentation (`+307`), coordinate stream (`+101`), validation seed and loaders. Initial parameters are bitwise equal, since the model is built after `seed_everything(seed)` and before any categorical draw (§17.4.8) |
+| Evaluation | `scripts/evaluate_joint.py`: 2,000 samples, 100 steps, the same `--seed`, the same atom-count draws, the same per-chunk coordinate seeds, the same reference sets and the same noise ladder |
+
+What **differs**, and nothing else:
+1. **The categorical path for all three fields.** The prior is `U(S^{K-1}_+)` (§9), the interpolant is the sphere geodesic to `phi(xi_eps(e_k))` (§7), and the sampler update is Eq. 28 with `kappa = t` (§12). Atom types (`K = 5`), charges (`K = 3`) and bonds (`K = 5`) share one `FisherPathConfig`, as Phase 5's three fields share one `GumbelPathConfig` (§13).
+2. **The categorical RNG stream names and seeds** (§17.4.4), needed so that checkpoints cannot be confused (§18.2).
+3. **The checkpoint metadata keys** (§17.4.6).
+4. **`logit_clamp` is applied at sampling only**, to the logits before `softmax`, and never inside the training loss. This keeps the training objective the identical cross-entropy Phase 5 minimised. Training logits are left unbounded and monitored: `max |logit|` by `t` bin per field (§23.1, R14). `logsumexp` keeps the loss finite at the measured `~66`.
+
+#### 17.4.2 `JointMolecularFisherPath` (`src/flows/joint_path.py`)
+
+This is a sibling of `JointMolecularPath`, which is **not touched**. It holds one `CoordinateFlow` and one `FisherRaoPath`.
+
+```python
+class JointMolecularFisherPath:
+    def sample(self, coords, atom_types, charges, bonds, atom_mask, atom_counts, pair_mask=None, *,
+               coordinate_generator=None, fisher_generator=None,
+               charge_fisher_generator=None, bond_fisher_generator=None,
+               time=None) -> NoisyMolecularBatch
+```
+
+The draw order is fixed, mirrors `JointMolecularPath` step for step, and is documented in the class docstring:
+
+1. **The time, then the coordinate noise, from `coordinate_generator`.** These are the same two calls with the same arguments as `JointMolecularPath.sample`, so for the same batch they produce bitwise the same `t`, `coords_t` and `coord_target`.
+2. **The atom prior from `fisher_generator`:** `sample_uniform_sphere(atom_mask, 5)`, exactly `atom_mask.sum() * 5` uniforms (§9.2).
+3. **The charge prior from `charge_fisher_generator`:** `sample_uniform_sphere(atom_mask, 3)`, one `K = 3` draw per real atom.
+4. **The bond prior from `bond_fisher_generator`:** `sample_uniform_sphere(upper, 5)` on the canonical pairs only. The diagonal, the lower triangle and padding draw nothing.
+
+Then, per field, the path computes the sphere state `x_t = geodesic(x_0, phi(xi_eps(e_k)), t)` on mask-selected flat tensors (C3) and feeds `p = x_t^2` to the model. For bonds it computes on `upper` and then calls `mirror_upper_triangle`. Squaring is elementwise, so mirroring before or after squaring gives bitwise the same result. Mirror the **sphere** state, so that the stored `bond_source` / `x_t` are symmetric too. `joint_model_state` already asserts bitwise bond symmetry and zero padding, and it is reused unchanged.
+
+`NoisyMolecularBatch` gains `atom_source`, `charge_source` and `bond_source`, all `Tensor | None = None`. These are the sphere-side `x_0`. The Fisher path populates them, and the Gumbel paths leave them `None`. The endpoint loss does not read them; the diagnostics read them, and OT would if it is ever enabled.
+
+#### 17.4.3 `JointMolecularFisherObjective` (`src/training/objectives.py`)
+
+```python
+class JointMolecularFisherObjective:
+    name    = "joint_coordinate_atom_charge_bond_fisher"
+    streams = ("coordinate", "fisher", "charge_fisher", "bond_fisher")
+    terms   = ("coord", "atom", "charge", "bond")
+```
+
+- **`prepare_batch`:** byte-identical to `JointMolecularObjective.prepare_batch`. Extract the body into a module-level `_prepare_molecular_batch(batch, device, path)` used by both, rather than copying it. Its label-range and bond-symmetry checks therefore stay in one place.
+- **`loss`:** the `JointMolecularObjective.loss` body with one line changed, the `self.path.sample(...)` call and its generators. The four `_prediction_field` pulls, the bond-logit symmetry check, the four `per_molecule_*` terms, `reduce_terms` and `combine_losses` are verbatim. The constructor takes `weights` and `time_weighting` so the code shape matches, and the training script passes the defaults (`1.0`, `"none"`).
+- **`metadata()`:** publishes `fisher_path_config` and never `gumbel_path_config`. It also publishes `coordinate_path_config`, `loss_weights`, the time-weighting metadata from the shared helper (which publishes nothing when off), `objective`, `loss_terms` and the descriptive keys. The `rng_streams` text names the four Fisher-side draws of §17.4.2.
+
+`JointMolecularObjective` is **not touched**, and its metadata is frozen (§18.3).
+
+#### 17.4.4 Streams and seeds (`src/training/trainer.py`)
+
+`TrainingConfig` gains six optional seeds, and each resolved seed gets an offset distinct from every one already taken:
+
+| Stream | Training offset (from `seed`) | Validation offset (from the resolved validation seed) |
+| --- | --- | --- |
+| taken | `+101` coordinate, `+211` data order, `+307` augmentation, `+401` gumbel, `+601` charge_gumbel, `+701` bond_gumbel | `+503` gumbel, `+607` charge_gumbel, `+709` bond_gumbel |
+| **`fisher`** | **`+801`** | **`+803`** |
+| **`charge_fisher`** | **`+811`** | **`+813`** |
+| **`bond_fisher`** | **`+821`** | **`+823`** |
+
+`training_stream_seeds()` and `validation_stream_seeds()` gain the three keys, which makes seven in total. `_stream_generators` builds only the streams an objective names, so the Gumbel objectives never instantiate the Fisher streams and vice versa. **Phase 5 bitwise-unchanged claim:** existing objectives' generators, draws and metadata are unaffected. Their `training_config` gains the six seed fields, defaulted, which is not part of `_check_resume_objective`. Verify before merging that a Phase 5 `last.pt` still resumes: load it in a test, as for R10.
+
+A new `fit_molecular_fisher_flow(...)` mirrors `fit_molecular_flow` and builds `JointMolecularFisherObjective`.
+
+The **one amended test** is still `test_stream_seeds_are_distinct`, whose exact-equality dicts grow from four keys to seven (§20.3).
+
+#### 17.4.5 Sampler (`src/flows/sampler.py`)
+
+- **`FisherSamplerConfig`:** frozen, with `categorical_fields` validated exactly as `JointSamplerConfig` validates them, and `steps`, `sigma_coord`, `max_atoms` and `fisher: FisherPathConfig`. `to_dict()` has a `"fisher"` key and never a `"gumbel"` key. `JointSamplerConfig` is **byte-identical**.
+- **`sample_molecules`:** accepts either config and dispatches on `isinstance`. The Fisher branch keeps the existing signature and **reuses the existing generator arguments**: `categorical_generator` for atoms, `charge_generator` and `bond_generator`. The evaluator's per-chunk seeds (`seed + chunk`, `+ CATEGORICAL_SEED_OFFSET`, `+ 2,000,000`, `+ 3,000,000`) therefore carry over. Both paths then sample from **identical coordinate prior noise and identical atom counts per chunk**.
+- **Per step:** there is one model call on the joint state at `t_n`, exactly as now (a simultaneous Euler step). The coordinates update exactly as now. Each categorical field updates as `x <- renormalize(exp_x(c_n log_x(sqrt(softmax(clamp(logits, ±15))))))` on its mask, with `c_n = min(1, 1/(N-n))`. For bonds the step runs on `upper`, followed by `mirror_upper_triangle` and the existing bitwise-symmetry and invalid-pair assertions, which apply unchanged. The `trained_terms` check (`check_trained_fields`) applies unchanged.
+- **Decode:** `argmax` on `p = x^2`. Bonds are decoded on `upper` and the integer class is mirrored, as in Phase 5. `GeneratedBatch.atom_state`, `charge_state` and `bond_state` hold the **simplex** `p`, so every downstream consumer reads probabilities as it does today. The new fields are defaulted: `path`, and `per_field` entries carrying `orthant_activations`, `max_norm_error`, `feasibility_violation_rate`, `infeasible_state_rate`, `decode_agreement` and `max_abs_logit`.
+
+#### 17.4.6 Checkpoint, evaluator and job
+
+- **Checkpoint:** `objective = "joint_coordinate_atom_charge_bond_fisher"`, `loss_terms = ["coord", "atom", "charge", "bond"]`, `fisher_path_config`, and no `gumbel_path_config`. `rng_state` carries `fisher_generator`, `charge_fisher_generator` and `bond_fisher_generator`. `format_version` stays `1`. The four refusals of §18.2 hold against both Gumbel objectives.
+- **Evaluator (`scripts/evaluate_joint.py`):** add the Fisher objective to `JOINT_OBJECTIVES` and branch on it.
+  - The fixed-draw validation uses `JointMolecularFisherPath` with the three validation Fisher seeds. The coordinate validation seed is unchanged, so the **per-`t` coordinate MSE is paired draw for draw with Phase 5's**. That is the §1.2 mechanism check.
+  - **`own_state_posterior` is omitted for all three fields** (§26 item 10). `marginal` is path-agnostic, since it is the cross-entropy of the train class frequencies, and it stays.
+  - Class-resolved recall and precision by `t` group stay. Read them with §14.1: under Fisher, recall above `t ≈ 0.52` is about 1 by construction, so only the `t < 1/2` rows carry information. Even those rows score a different prediction problem from the Gumbel rows (I14), so they are diagnostics, not the cross-path verdict.
+  - `--inits` is `uniform_sphere` only. The Phase 5 comparator row is its `gumbel` init. Its `uniform` row is not a comparator.
+  - The Gumbel branches stay byte-identical, `metadata["gumbel_path_config"]` included.
+- **Training script:** `scripts/train_joint_baseline.py` gains `--path {gumbel,fisher}` (default `gumbel`). `--path fisher --fields all` calls `fit_molecular_fisher_flow`. Under `fisher` the script rejects the Gumbel-only flags (`--tau-max`, `--lambda-decay`, `--beta`, `--sampler-init`), any non-default loss weight, and `--time-weighting` other than `none`. The weight and time-weighting refusals enforce item 15 (c) in code rather than by convention.
+- **Jobs:** `jobs/fisher_train_full.slurm` is a copy of `jobs/joint_train_full.slurm` with `--path fisher`. Its defaults are the Phase 5 recipe (`STEPS=93750 LAYERS=9 HIDDEN=256 BATCH=32 LR=1e-4`). It does not expose any loss-weight or time-weighting variable, and its `NAME` defaults to `fisher_full_L9H256_B32_S93750`, a fresh directory (§18.4). The header states that every default must equal Phase 5's or the pairing is void. `jobs/fisher_eval.slurm` is a copy of `joint_eval.slurm` with the same `NUM_SAMPLES`, `STEPS` and `--seed`, and the Phase 5 output routing extended to `outputs/fisher/`. The existing jobs are not edited.
+
+#### 17.4.7 What must be measured before the cluster run (gate C-b, extended)
+
+All of this is CPU-minutes on the laptop:
+
+1. **I14 floors for the new fields, on both paths, per `t` bin.** Use the context-free own-state floor at the QM9 laws from `PHASE5_PLAN.md` §5 (read the laws there; do not recompute them).
+   - **Gumbel:** the floor is flat in `t`. Phase 5's own-state posterior already gives it: charge `0.0514` and bond `0.2070` on the validation draws.
+   - **Fisher:** use the §22.4 exact oracle, which holds for any `K` with one-hot targets, at `eps = 0`. Use Monte-Carlo or quadrature at `eps = 1e-3` (R22).
+   - Without these, the Fisher charge and bond cross-entropies cannot be read at all.
+2. **Rare-class recovery toys at the QM9 laws** (R23):
+   - a single `K = 3` variable at the charge law (`-1` and `+1` at about 0.4 % and 1 %);
+   - a single `K = 5` variable at the all-pairs bond law (about 88 % `NO_BOND`; DOUBLE and TRIPLE under 1 % of pairs).
+   
+   Run both paths, each with the exact oracle and with the trained MLP, at 20,000 samples and steps `{25, 50, 100, 200}`. Report the generated frequency of every class against the law, not only the total variation. This is the cheapest test of the one claim run 1 exists to make. **The Gumbel exact posterior generates the ≲1 % classes not at all** (`PHASE5_PLAN.md` §12.5; `tests/test_gumbel_flow.py::ChargeAndBondRecoveryTests`). If the Fisher endpoint path also generates zero at these laws, the run's main hypothesis is already refuted on the toy, and that must be known before GPU time is spent.
+3. **A bond-shaped tensor test.** On a `[B,N,N,5]` tensor with variable atom counts, the prior, the path and the sampler keep the draw count at `upper.sum() * 5`, bitwise symmetry and an exactly zero diagonal, lower triangle and padding, for states **and** velocities (C2, C3).
+
+#### 17.4.8 The pairing claim, and how it is checked (replaces §19's coordinate + atom version for run 1)
+
+For the same seed, batch size, capacity and data directory, a four-field Fisher run and the Phase 5 run have:
+- the same initial parameters;
+- the same batches in the same order;
+- the same `coordinate` generator draws (time, then noise);
+- hence bitwise the same `t`, `coords_t` and `coord_target` at every optimizer step and on every fixed validation batch.
+
+They differ only in the categorical states the EGNN reads and in the categorical sampler. The **coordinate loss** is therefore expected to differ from step 0, because the model reads the categorical state. That difference is the measured effect, not a pairing failure. Gate F4 checks the draws, not the loss.
+
+Tests, in `tests/test_joint_path.py` and `tests/test_joint_trainer.py`:
+- `JointMolecularFisherPath.sample` and `JointMolecularPath.sample` at the same seed return bitwise-equal `time`, `coord_target` and coordinate generator state.
+- Changing any one Fisher stream's seed changes only that field's state.
+- After a two-step fit, the `coordinate` generator state is `torch.equal` between the Fisher and Gumbel four-field objectives.
+- The initial `state_dict` built by the training script at seed `0` is equal for `--path fisher` and `--path gumbel`.
+- A resume across the two four-field objectives is refused in both directions, by name.
+- A Phase 5 checkpoint still resumes under `JointMolecularObjective` after the trainer change.
+- `test_stream_seeds_are_distinct` is extended to seven keys.
+
+Plus the sampler tests of §20.2, run with `categorical_fields=("atom", "charge", "bond")`.
+
+#### 17.4.9 Implementation order for run 1
+
+1. The path module (§17.1), with its tests (§20.1) including the `K = 3` and bond-shaped cases.
+2. `sample_uniform_sphere` and `sphere_violation` in `base.py`.
+3. The §17.4.7 toys and floors, at gate C-b. **Stop here and report if item 2 of §17.4.7 shows no rare-class recovery.**
+4. `JointMolecularFisherPath`.
+5. `JointMolecularFisherObjective` and the `_prepare_molecular_batch` extraction.
+6. The trainer seeds and `fit_molecular_fisher_flow`.
+7. The sampler branch.
+8. The script flags and the evaluator branch.
+9. The jobs.
+10. The laptop smoke run: a two-step four-field fit on a few dozen molecules, plus one sample-and-decode and one `evaluate_joint.py` pass on that checkpoint.
+11. The cluster submission, after F2, C-b, F4 and C-e. C-c no longer blocks: it existed to choose run 1's parameterization, which is now decided. The inference-field ablation runs on run 1's checkpoint afterwards (§23.2).
+
 ## 18. Checkpoint and manifest contract
+
+*For run 1 (four-field), §17.4 governs where it differs from this section; the four-field checkpoint keys are in §17.4.6.*
 
 ### 18.1 What a Fisher checkpoint carries
 
@@ -897,6 +1086,8 @@ Renaming it to a path-agnostic `categorical_path_config`, or adding any discrimi
 Not a choice but a consequence of §18.2, and the same consequence [`PHASE5_PLAN.md`](PHASE5_PLAN.md) records for Phase 5. No existing checkpoint is read, rewritten or invalidated by anything in this plan; the new job file enforces it by giving `NAME` a `fisher_` prefix. Note that `gumbel_seed` is still recorded in a Fisher run's `training_config` and simply unused, because the field belongs to `TrainingConfig` rather than to the objective; that deserves a one-line comment in the config docstring.
 
 ## 19. The coordinate stream stays bitwise identical
+
+*For run 1, the four-field claim and its tests are §17.4.8, which also corrects F4: the draws match, the coordinate loss does not.*
 
 **Claim.** For the same seed, batch size, capacity and data directory, a Fisher training run draws from the `coordinate` generator the same numbers in the same order as the Phase 4 Gumbel run.
 
@@ -945,6 +1136,8 @@ House convention: one `tests/test_<topic>.py` per topic, `unittest.TestCase` gro
 
 ### 20.3 The one required amendment, stated honestly
 
+*Four-field run (§17.4.4):* the amended test's dicts grow to seven keys, and the four-field tests are listed in §17.4.7-17.4.8.
+
 `tests/test_joint_trainer.py:45-50` asserts `training_stream_seeds()` and `validation_stream_seeds()` by **exact dict equality**. §17.3 adds a third key, so those two assertions must become superset assertions plus a `fisher` check. **The honest baseline claim is therefore "150 of 151 tests unchanged, 1 amended (2 assertions)", not "151 unchanged".** The alternative — leaving `training_stream_seeds()` two-keyed and threading the Fisher seed in by another route — is worse, because it breaks the invariant that `_stream_generators` can satisfy any objective's `streams` from the config alone. The same fork applies to [`PHASE5_PLAN.md`](PHASE5_PLAN.md) §8 and should be settled once for both (§26).
 
 *Settled by Phase 5 (2026-11-26):* the test kept **exact dict equality** and was extended to four keys. It is now `tests/test_joint_trainer.py:81-88`, `test_stream_seeds_are_distinct`. A `fisher` key means extending both dicts once more, to five keys. The honest claim becomes "203 of 204 unchanged, 1 amended (2 assertions)".
@@ -954,6 +1147,8 @@ House convention: one `tests/test_<topic>.py` per topic, `unittest.TestCase` gro
 All of `tests/test_gumbel_flow.py` (including the paper-reproduction classes pinned to `init="uniform"`), `test_coordinate_flow.py`, `test_sampler.py`, `test_egnn_model.py`, the three metrics test files, the QM9 data tests, all existing classes in `test_joint_path.py` and `test_joint_sampler.py`, and all of `test_joint_trainer.py` except the two amended assertions. The design is additive precisely so this holds: `GumbelPathConfig` and `JointSamplerConfig` are frozen in place, the `gumbel` stream keeps its name and seed, and every new dataclass field carries a default.
 
 ## 21. Slurm jobs
+
+*For run 1, the jobs are `jobs/fisher_train_full.slurm` and `jobs/fisher_eval.slurm` (§17.4.6), copied from the Phase 5 jobs. The coordinate + atom jobs below are optional.*
 
 Follow the existing conventions of `jobs/joint_train_scaled.slurm`: the same account, partition, GPU count and CPU count, `set -euo pipefail`, the project directory, the module load followed by `source .venv/bin/activate`, env-var settings so one file covers a grid, auto-resume from `last.pt`, and **`STEPS` fixed per `NAME`** because the warmup-cosine schedule is built from it and restored from the checkpoint.
 
@@ -987,7 +1182,7 @@ The point of this work is a paired comparison, so the design has to make exactly
 
 ### 22.2 What is held fixed, what varies, and the one invalid comparison
 
-Held fixed: the full `EGNNConfig` including the chosen `num_layers`/`hidden_dim` and the recorded parameter count; the data and the provisional split with its hash (train `96,663` / validation `19,835` / test `12,930`); batch size 32 with the existing bucket limits and `drop_last=False`; AdamW at LR `1e-4` with 5% linear warmup then cosine decay to `1e-6`; the step budget of the chosen recipe; the root seed and every derived stream seed except the categorical one; the `coordinate` stream's draw order; the atom-count prior and its seed; the sampler step count at the **release value of 100**; 2,000 samples scored against 2,000 QM9 validation molecules; `LossWeights` all `1.0`; and the entire evaluation code path, reference sets and noise ladder.
+Held fixed: the full `EGNNConfig` including the chosen `num_layers`/`hidden_dim` and the recorded parameter count; the data and the provisional split with its hash (train `96,663` / validation `19,835` / test `12,930`); batch size 32 with the existing bucket limits and `drop_last=False`; AdamW at LR `1e-4` with 5% linear warmup then cosine decay to `1e-6`; the step budget of the chosen recipe; the root seed and every derived stream seed except the categorical one; the `coordinate` stream's draw order; the atom-count prior and its seed; the sampler step count at the **release value of 100**; 2,000 samples scored against 2,000 QM9 validation molecules; the loss weights and time weighting; and the entire evaluation code path, reference sets and noise ladder. *Amended 2026-12-01:* Fisher runs use upstream's weights `3 / 0.4 / 1 / 2` and `flowmol` time weighting (§10.4). The existing Gumbel baselines used `LossWeights` all `1.0` and no time weighting, so holding this fixed needs the matched Gumbel run of §26 item 15. *Revised 2026-12-01 (user):* holding the coordinate treatment fixed is mandatory, because the comparison is categorical-only. **Settled the same day as item 15 (c):** Fisher runs use Phase 5's weights (`1.0`) and no time weighting, so this row is held fixed against Phase 5 directly. The amendment above is superseded.
 
 Varies: the categorical path class and its config only. Two deliberate non-variations:
 
@@ -1103,7 +1298,7 @@ T2, three correlated variables, 27 outcomes (floor `0.0078`):
 | **Fisher, endpoint (b), oracle** | **0.2054** | **0.1725** | **0.1588** | **0.1520** | 27 / 27 |
 | Fisher, trained MLP | — | — | — | — | **run invalid, see below** |
 
-The velocity parameterization reaches `1.2x` the floor on T1 and `1.5x` on T2, against the Gumbel baseline's `22x` and `15x`, and the trained MLP keeps almost all of it on T1 (`0.0081`, held-out cross-entropy `0.2722` against a Bayes floor of `0.2651`). The endpoint parameterization plateaus an order of magnitude higher and, on T2, **below the Gumbel baseline**. §10.3 holds the mechanism and the resulting run order.
+The velocity parameterization reaches `1.2x` the floor on T1 and `1.5x` on T2, against the Gumbel baseline's `22x` and `15x`, and the trained MLP keeps almost all of it on T1 (`0.0081`, held-out cross-entropy `0.2722` against a Bayes floor of `0.2651`). The endpoint parameterization plateaus an order of magnitude higher and, on T2, **worse than the Gumbel baseline** (higher total variation, `0.1520` against `0.117`). §10.3 holds the mechanism and the resulting run order.
 
 **One prototype cell is invalid and the reason is kept deliberately.** The T2 trained-MLP run produced `NaN` (held-out cross-entropy `nan`, collapse to 1 of 27 outcomes at total variation `0.5981` — a `NaN` artifact, not a path result). It is **not** the interpolant: over 2,000,000 draws, `min angle(x_0, x_1)` is `1.906e-02` (`K=5`) and `1.245e-03` (`K=3`), `P(angle < 1e-4) = 0`, and there were **zero** non-finite rows in either dtype. It is **not** optimizer divergence: a controlled float32 re-run of the identical recipe reached loss `0.2183` against a Bayes floor of `0.2003` with no non-finite step. What remains, and what the two runs differ in, is a guard constant — `clamp_min(1e-300)` underflowing to exactly `0.0` in float32. **Diagnosed to a dtype-dependent guard constant, not fully confirmed.** The transferable rule is C4 in §22.1.
 
@@ -1115,7 +1310,7 @@ Thresholds are stated now, before any number exists, and each is judged against 
 | --- | --- |
 | **Fisher becomes the default** | on run 1 or run 2, *all* of: atom-type total variation to train `<= 0.040` (from `0.059`); N `>= 0.038` and O `>= 0.051` (within 1.5x of train); within-count modal share in `[0.25, 0.40]`, so diversity is not traded away; EDM atom stability not worse by more than `0.010`; paired validation coordinate MSE not worse by more than `0.005` |
 | **Retained as a second, selectable path** | some of those improve and others regress, or the improvements sit inside the bootstrap interval. **This is the expected outcome and is not a failure** — it is the status the increasing-signal Gumbel variant already holds |
-| **Abandoned** | runs 1 and 2 both regress on atom-type total variation *and* on diversity without improving stability; or the numerics cannot be made to pass in float32 at molecule scale; or the per-time diagnostics show the model learned only the `t > 1/2` half (cross-entropy gap to floor near zero above `1/2` and near `H(pi)` below it) |
+| **Abandoned** | runs 1 and 2 (run 2 only if (a) is ever started; §10.3, 2026-12-01) both regress on atom-type total variation *and* on diversity without improving stability; or the numerics cannot be made to pass in float32 at molecule scale; or the per-time diagnostics show the model learned only the `t > 1/2` half (cross-entropy gap to floor near zero above `1/2` and near `H(pi)` below it) |
 | **Indistinguishable because coordinate precision dominates** | **the likeliest case.** If both paths' atom stability, molecule stability and ladder sigma agree within the bootstrap interval, then stability is *uninformative* about the categorical path, and the decision falls back — by this pre-commitment — to atom-type total variation, N/O frequencies, diversity, the per-`t` cross-entropy gap to each path's own floor, the §23.1 feasibility and off-orthant diagnostics, and cost per step. Writing this down now is the point; retrofitting it after the run is how an over-claim gets published |
 | **Any molecule-stability or validity change** | report it, and attribute nothing to the categorical path without a mechanism (§3) |
 
@@ -1175,7 +1370,7 @@ Defaults are the baseline, one group changes at a time, selection on validation 
 
 **Requires retraining**, ordered by expected value rather than paper order:
 
-1. **Parameterization**, (b) endpoint against (a) velocity. The toys say this is the dominant axis. (a) changes the head and the loss, so its run is a **two-variable** change against Gumbel and must also be reported against the (b) run.
+1. **Parameterization**, (b) endpoint against (a) velocity. The toys say this is the dominant axis. (a) changes the head and the loss, so its run is a **two-variable** change against Gumbel and must also be reported against the (b) run. *Deferred 2026-12-01:* the endpoint method is the implementation (§10.3), so this ablation needs a new decision before it runs.
 2. **Source prior and time schedule together**, as the paper's own admission directs: the Gaussian-prior / endpoint / cosine variant it reports as substantially better is a *group*, and treating it as three independent switches wastes three jobs.
 3. **Smoothing `eps`** in `{0, 1e-3, 1e-2, 0.05}`. The effect is quantified in advance — it moves the identifiability threshold to `0.5201 / 0.5638 / 0.6436` (§14.1) — so it buys a narrow band of gradient signal. No exact oracle exists for `eps > 0`.
 4. **OT coupling on/off**, per-molecule scope only. Pre-measured so the result can be read: squared-geodesic cost `1.4962 -> 0.8687` (`41.9%`) at `B = 64`, `1.4550 -> 0.8424` (`42.1%`) at `B = 256`, `1.4489 -> 0.8298` (`42.7%`) at `B = 1024`. The reduction is large and nearly batch-size independent; **whether it buys anything is decided by the gradient-noise ratio and the straightness metric, measured, not assumed.**
@@ -1256,8 +1451,8 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 | **C-a** | the §22.1 preconditions C1-C4 pass and §15 is reproduced in the test suite | any toy run; a failing stream isolation makes every §22 number meaningless |
 | **F2** | 150 existing tests unchanged, the amended one, §20.1-20.2 passing, and the tiny end-to-end smoke check | cluster submission |
 | **C-b** | Tier 4 reproduces the §22.4 table and the §14.4 floors | cluster submission. The toys cost seconds and have already decided the parameterization question once |
-| **C-c** | the single-checkpoint inference-field ablation has been run | the choice of which parameterization gets run 1's GPU time |
-| **F4** | the coordinate validation term matches the Gumbel baseline **bitwise at step 0** and within noise thereafter | reporting any number |
+| **C-c** | the single-checkpoint inference-field ablation has been run | ~~the choice of which parameterization gets run 1's GPU time~~ *Moot since 2026-12-01:* the parameterization is decided (endpoint). The ablation now runs on run 1's checkpoint and blocks nothing |
+| **F4** | ~~the coordinate validation term matches the Gumbel baseline **bitwise at step 0** and within noise thereafter~~ *Corrected 2026-12-01:* the coordinate **draws** match the paired Gumbel run bitwise: the `coordinate` generator state, `coords_t` and `coord_target` on the fixed validation draws, and the initial parameters. The coordinate *loss* cannot match, even at step 0, because the EGNN also reads the categorical state and that state differs by construction. This is C1's rule, "generator state, not loss" (§17.4.8) | reporting any number |
 | **C-d** | real QM9 molecules score near the ceiling on every metric newly introduced here (feasibility is vacuous on real molecules; stability and distance metrics already have their QM9 rows) | scoring any generated sample with a new metric |
 | **C-e** | the §22.5 decision rule and §22.6 claim limits are written into the results document | filling in that document's numbers |
 | **G6 / G8** (inherited) | decoder correctness on real molecules; a checkpoint worth measuring (charge-aware atom stability `>~ 0.95`, equivalently `sigma <~ 0.03 A`) | any headline validity number, and any reading of validity as a model result rather than a geometry result |
@@ -1269,11 +1464,11 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 - **Still open: F0** (this plan's acceptance, including §26 items 13 and 14), and everything downstream of it.
 - **Inherited:** G8 is not met by the Gumbel baseline (charge-aware atom stability 0.898).
 
-Implementation order, each step independently testable: the path module (§17.1) → the `base.py` prior → the joint path → the objective → the trainer seeds → the sampler → the scripts → the jobs. Parameterization (a) follows as run 2 per §10.3. Charges and bonds come after Phase 5 exists for the Gumbel path, so the two paths are always compared at equal field coverage.
+Implementation order, each step independently testable: the path module (§17.1) → the `base.py` prior → the joint path → the objective → the trainer seeds → the sampler → the scripts → the jobs. Parameterization (a) is deferred and not implemented (§10.3, decided 2026-12-01). Charges and bonds come after Phase 5 exists for the Gumbel path, so the two paths are always compared at equal field coverage. *Superseded for run 1 (2026-12-01):* Phase 5 exists and run 1 is four-field, so the order is §17.4.9's.
 
 ## 26. Open items needing a decision
 
-1. **Run order and parameterization scope.** §10.3 pre-commits to (b) as run 1 for comparison cleanliness, the free inference-field ablation before it, and (a) as run 2. The alternative is to go straight to (a) on the toy evidence and accept a two-variable comparison against Gumbel. Recommendation: **the pre-committed order**, because it keeps one clean one-variable run on the record.
+1. ~~**Run order and parameterization scope.** §10.3 pre-commits to (b) as run 1 for comparison cleanliness, the free inference-field ablation before it, and (a) as run 2. The alternative is to go straight to (a) on the toy evidence and accept a two-variable comparison against Gumbel. Recommendation: **the pre-committed order**, because it keeps one clean one-variable run on the record.~~ **Settled 2026-12-01 (user):** the training method is the endpoint parameterization (b). (a) is deferred, not run 2 (§10.3).
 2. **Network input: `simplex` (`p = s^2`) or `sphere` (`s`)?** Recommendation: **`simplex`**, to keep the Phase 4 input semantics identical. Recorded in the checkpoint either way.
 3. **Smoothing `eps`.** Recommendation: **`1e-3`**, with `0` retained as the literal-Algorithm-1 baseline. Note there is no exact oracle for `eps > 0` (§22.4).
 4. **Orthant and off-support policies.** Both are first-class sampler decisions, not rounding cleanup (§14.2, §23.1). Recommendation: **`project` for both**, counted and reported, with `none` available as a diagnostic.
@@ -1290,6 +1485,7 @@ Implementation order, each step independently testable: the path module (§17.1)
     - **(b)** Make run 1 four-field against Phase 5 run 1, with the coordinate + atom run optional.
 
     Both are one-variable path comparisons at equal coverage, and both cost one 93,750-step 9/256 run. Against (a): its baseline has molecule stability 0.0175, which cannot separate the paths, and every categorical weakness the Gumbel path now shows is in charges and bonds (§1.2 item 2). Against (b): more code must pass before the first submission, namely the `K = 3` and bond-shaped toy tiers (R23) and the charge and bond I14 floors. Each of those is CPU-minutes. **Recommendation: (b).** The path module is per field by construction (§2 item 2), so (b) adds tests, not architecture. The parameterization order of §10.3 applies unchanged within (b).
+    **Settled 2026-12-01 (user): (b).** Run 1 is four-field against Phase 5, specified in §17.4.
 14. **New, 2026-11-27: re-set §22.5's thresholds** against the paired column, before any Fisher number exists (R28). *Proposal, not adopted*, for a four-field run against Phase 5. **Fisher becomes the default** only if all of these hold:
     - bonded-only DOUBLE `>= 0.022` and TRIPLE `>= 0.010`, which is within 1.5x of train (0.033 / 0.015; Phase 5 scores 0.019 / 0.007);
     - molecules with a triple bond `>= 0.165`, within 1.5x of 0.247 (Phase 5 scores 0.122);
@@ -1303,6 +1499,18 @@ Implementation order, each step independently testable: the path module (§17.1)
     - within-count modal share in `[0.20, 0.40]`.
 
     The "retained" and "abandoned" rows keep their structure. Recommendation: adopt this form. The exact numbers are the user's call, and they must be fixed before the run.
+15. **New, 2026-12-01: pairing under upstream's loss settings.** §10.4 adopts upstream's loss weights and time weighting for Fisher runs. The existing Gumbel baselines (Phase 4 9/256 and Phase 5) used weights `1.0` and no time weighting, so against them a Fisher run changes three things. Options:
+    - **(a)** Train a matched Gumbel baseline at the same recipe with `--coord-weight 3 --atom-weight 0.4 --charge-weight 1 --bond-weight 2 --time-weighting flowmol`. That is one more 93,750-step 9/256 cluster run, and the code supports it today.
+    - ~~**(b)** Compare against the existing baselines and label the result a three-variable change.~~ *Ruled out 2026-12-01 (user):* the comparison must differ in the categorical path only.
+    - **(c)**, added 2026-12-01: run Fisher at **Phase 5's loss settings**, that is all weights `1.0` and no time weighting. Phase 5 is then the exact paired baseline. The coordinate objective is the same as Phase 5's term for term, and no extra Gumbel run is needed. It departs from upstream's loss, which §10.4 adopted.
+
+    ~~Recommendation: **(a)**, because every pre-committed reading in §22 assumes one variable.~~ *Revised 2026-12-01:* **(a)** and **(c)** both keep the coordinates identical between the arms, so both give a categorical-only comparison. They differ in cost and in how they read:
+    - **(c)** needs no extra run, and Phase 5 becomes the direct baseline.
+    - **(a)** keeps upstream's loss, at the cost of one more cluster run. Its `flowmol` weighting also affects the two paths unequally: 79 % of the weight falls on `t > 1/2`, where the Fisher cross-entropy floor is 0 and the Gumbel floor is flat.
+
+    **Recommendation: (c).** Still open under (a) only: the coordinate frame (§10.4 item 1), which must be the same in both arms. The §22.5 thresholds (item 14) are set against Phase 5 under (c), or against the matched baseline under (a).
+
+    **Settled 2026-12-01 (user): (c).** Fisher runs use all weights `1.0` and no time weighting, and Phase 5 (`checkpoints/joint/full_L9H256_B32_S93750`) is the paired baseline. No matched Gumbel run is needed. The coordinate frame question does not arise. Item 14's thresholds are therefore set against Phase 5, which resolves the item 14 / item 15 conflict, but their exact values are still the user's call.
 
 ## 27. References and provenance
 
