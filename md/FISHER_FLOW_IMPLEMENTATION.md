@@ -37,7 +37,7 @@ This is **not a numbered project phase.** Phases 1-6 are defined in the master p
 - **G0:** clear, per [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md) §11. It cleared on that section's reading, *not* on §25's literal thresholds: the 32-molecule retry reached late-`t` coordinate loss 0.447 / 0.423 and stability 0.619 / 0.176. §11 shows those samples land on the ladder rung their accuracy predicts, which rules out the path or sampler defect G0 exists to catch.
 - **F1:** settled. The recipe is 9 layers / 256 hidden, 93,750 steps, batch 32, LR `1e-4`, all weights `1.0`.
 - **Field coverage:** equal coverage exists, since the Phase 5 Gumbel run is trained and scored.
-- **Remaining before implementation:** **F0** alone, which is the acceptance of this specification, the §10.3 run order and the §26 decisions, including the new items 13 and 14.
+- **F0: accepted 2026-12-01 (user)**, covering this specification, §17.4, the §10.3 decision and the §26 decisions, with §26 item 14's thresholds written into §22.5.1. **Nothing gates implementation any more** except the stage gates of §25 (C-a, C-b, F2, F4, C-e).
 
 **What Phase 5 measured that changes this plan.** Same recipe, paired draws, against Phase 4 9/256:
 - coordinate MSE 0.988 → **0.674**;
@@ -138,7 +138,7 @@ The prose convention and the operative objects disagree, and Algorithm 1 line 3 
 
 ### 4.2 Smoothing the data endpoint
 
-§3.1 moves the Dirac masses off the vertices into the relative interior "by simply applying any smoothing function", citing label smoothing (ref 70, Szegedy et al.), and §3.2 motivates the sphere map partly because flowing to a vertex makes the Fisher-Rao norm diverge. Algorithm 1 line 4 instead comments that the one-hot `x_1` is already *on* `S^d_+`, i.e. the unsmoothed vertex is admissible because the metric extends to the boundary. Neither a smoothing function nor a strength is specified anywhere in the paper. Both statements are true of different objects; §8 resolves it and the choice is **[adaptation]**.
+§3.1 moves the Dirac masses off the vertices into the relative interior "by simply applying any smoothing function", citing label smoothing (ref 70, Szegedy et al.), and §3.2 motivates the sphere map partly because flowing to a vertex makes the Fisher-Rao norm diverge. Algorithm 1 line 4 instead comments that the one-hot `x_1` is already *on* `S^d_+`, i.e. the unsmoothed vertex is admissible because the metric extends to the boundary. Neither a smoothing function nor a strength is specified anywhere in the paper, and the released QM9 code uses none. **Decided 2026-12-01 (user): no smoothing is implemented.** The target is the literal one-hot vertex of Algorithm 1 line 4 (`eps = 0`). §8 is kept as a record of what smoothing would do and of when it could be introduced as a remedy.
 
 ### 4.3 The symbol `S^d_+` is overloaded
 
@@ -148,7 +148,7 @@ Eq. 6 maps into the **unit** sphere's positive orthant, while Appendix B defines
 
 | Quantity | Paper | This plan |
 | --- | --- | --- |
-| Smoothing function `xi` and its strength | "any smoothing function" (§3.1) | **[adaptation]** §8, label smoothing at `eps = 1e-3` |
+| Smoothing function `xi` and its strength | "any smoothing function" (§3.1) | **None implemented** (decided 2026-12-01). The target is the one-hot vertex, as in Algorithm 1. §8 records smoothing as a possible remedy only |
 | Numerical guards (`arccos` clamping, `sin` near zero, `t -> 1`) | Not discussed; implementation delegated to ports of `Manifolds.jl` / `geoopt` (Appendix F.1) | **[adaptation]** §7.2-7.3, with measured tolerances |
 | Time schedule `kappa` in Eq. 28 | Symbol introduced with no definition or default; §4.4 separately notes a cosine schedule helped a competing method | **[adaptation]** §12.1, identity by default, cosine as a named ablation |
 | Decoder | "sampling using the mapped categorical or greedily by ... the closest vertex" (§3.2) | `argmax`, matching the Gumbel baseline so both paths share a decoder (§12.3) |
@@ -246,7 +246,7 @@ The greek letters and sub/superscripts did not survive text extraction from the 
 
 ```text
 x_0 ~ p_0 (prior, section 9)            on S^{K-1}_+
-x_1 = phi(xi_eps(e_k))                  smoothed one-hot target, section 8
+x_1 = phi(e_k) = e_k                    one-hot vertex target, no smoothing (section 8)
 t   ~ U(0,1)                            one t per molecule, shared with coordinates
 x_t = exp_{x_0}( t log_{x_0}(x_1) )     = ( sin((1-t)a) x_0 + sin(t a) x_1 ) / sin(a)
 u_t = x_t_dot                           (Algorithm 1 line 7)
@@ -301,7 +301,15 @@ An independent measurement of the same effect, taken with a chord-based angle `a
 
 `v_theta(t, x_t) = pi_{x_t}(v~_theta) = v~_theta - <x_t, v~_theta> x_t` with `v~_theta in R^K` unconstrained (§3.2, Nash-embedding argument). `pi_{x_t}` is a surjection onto `T_{x_t} S^{K-1}` and `u_t` lies in that space, so the parameterization is **exactly expressive** and introduces no approximation error. Measured `max |<x, pi_x(v~)>| = 1.27e-15` (f64) / `7.75e-07` (f32) over 4,096 random pairs. What it does *not* do is respect the orthant: see §12.4.
 
-## 8. Smoothing the target
+## 8. Smoothing the target — not implemented; a possible remedy only
+
+**Decided 2026-12-01 (user): the implementation does not smooth the target.** The paper names smoothing only in passing (§3.1, "any smoothing function") and fixes neither a function nor a strength. Its Algorithm 1 uses the unsmoothed vertex, and the released QM9 code uses none (`fisher-flow-upstream-code`: no label smoothing). The `eps = 1e-3` that earlier drafts of this plan used came from neither source. `FisherPathConfig` therefore has **no smoothing field**, and every target, test and oracle in this plan is the one-hot case.
+
+The subsections below stay as a record of what smoothing would cost and buy. Read them as a **candidate remedy, to be introduced only by a new recorded decision, and only if one of these problems is observed in a run:**
+- **Unbounded logits that the sampling-time clamp cannot contain.** The exact-zero floor leaves the cross-entropy optimum at infinite logits (§14.3, R14). Smoothing gives the optimum a finite value. The sampling-time clamp cannot help if training itself overflows or the logits drift.
+- **Ill-conditioned log map near a vertex.** Only if the `mixture_logs` inference field or another `log/(1-t)` form is used close to `t = 1` (§7.3).
+
+If it is ever introduced, it enters as a named, separately labelled change against the unsmoothed run, applied to **Fisher only**, since Gumbel has no analogue. It is therefore a two-variable change (path and target), and it needs the toy and oracle work flagged in R22.
 
 ### 8.1 The tension of §4.2, resolved
 
@@ -309,7 +317,7 @@ An independent measurement of the same effect, taken with a chord-based angle `a
 - **Smoothing is required exactly where a `1/p_i` or `1/sqrt(p_i)` appears**: the Fisher-Rao metric of Eq. 5, Appendix B's `exp_p`, any log-probability feature, any `||.||^2_{g_FR}` evaluated on the simplex side. None of these is on the sphere route.
 - **Smoothing buys conditioning, not correctness, near `t = 1`.** With `eps > 0` the target sits at a positive angle from the vertex, so `log_{x_t}(x_1)` never has to resolve a direction toward a measure-zero corner.
 
-**[adaptation], default `eps = 1e-3`, `xi_eps(e_k) = (1 - eps) e_k + (eps/K) 1`.** This is ref 70's label smoothing, the only `xi` the paper names. The paper gives no value and its own Algorithm 1 uses `eps = 0`; keep `eps = 0` available as the literal-Algorithm-1 baseline and record the resolved value in the manifest.
+**Not adopted.** The candidate form, if the remedy were ever used, is `xi_eps(e_k) = (1 - eps) e_k + (eps/K) 1`, which is ref 70's label smoothing, the only `xi` the paper names. The implementation uses `eps = 0`, which is the literal Algorithm 1.
 
 ### 8.2 The distance scale that `eps` sets
 
@@ -328,7 +336,7 @@ An independent measurement of the same effect, taken with a chord-based angle `a
 
 Reference scale: two distinct vertices are orthogonal, so `d_FR(e_i, e_j) = pi = 3.141593` is the diameter of `S^{K-1}_+` in Fisher-Rao units and `alpha <= pi/2 = 1.570796` always. At `eps = 1e-3` the target moves `0.0566/2.214 = 2.6%` of the centre-to-vertex distance (`K=5`) — negligible for the path, sufficient to keep `p_i >= 2e-4`.
 
-Record `smoothing: {"kind": "label_smoothing", "eps": 1e-3}`, the resulting `min_i p_{1,i}`, `d_FR(xi_eps(e_k), e_k)`, and the fraction of decoded classes that change when `eps` varies — which must be exactly zero, since `argmax xi_eps(e_k) = k`.
+*If the remedy is ever used,* record `smoothing: {"kind": "label_smoothing", "eps": ...}`, the resulting `min_i p_{1,i}`, `d_FR(xi_eps(e_k), e_k)`, and the fraction of decoded classes that change when `eps` varies, which must be exactly zero since `argmax xi_eps(e_k) = k`. The implementation records `smoothing: null`.
 
 ## 9. Source distribution
 
@@ -617,7 +625,7 @@ One frozen, validated, serializable config, nested in the model/run configuratio
 | `time_convention` | `"data_at_one"` | **[adaptation]**, §4.1 |
 | `representation` | `"sphere_unit"` | **[adaptation]**, §6.1; `"sphere_radius2"` only changes units |
 | `network_input` | `"simplex"` | **[adaptation]**, §6.4, forced by `atom_feature_dim == atom_classes` |
-| `smoothing_eps` | `1e-3` | **[adaptation]**, §8; `0.0` is literal Algorithm 1 |
+| ~~`smoothing_eps`~~ | **no field** | Removed 2026-12-01: the target is the one-hot vertex, as in Algorithm 1. §8 holds the remedy, which would add the field by a new recorded decision. The manifest records `smoothing: null` |
 | `prior` | `"uniform_orthant"` | §3.5, `p_0 = U(S^d_+)` = `Dirichlet(1/2)` |
 | `parameterization` | `"endpoint"` | F.6 Eq. 28. **Decided 2026-12-01 (§10.3).** `__post_init__` rejects `"velocity"` (Eq. 7 / Algorithm 1) until (a) is started by a recorded decision |
 | `endpoint_loss` | `"cross_entropy"` | **[adaptation]**, §10.2 |
@@ -659,7 +667,7 @@ The bound is tight to five decimals, and `K = 3` behaves the same (`0.3320` at `
 
 1. **Both loss floors are exactly zero for `t > 1/2`** and positive only below it (§14.4).
 2. **Half of a uniform `t` batch is spent on a solved problem.** Per-time-bin losses are mandatory, and a `t` distribution biased toward `t < 1/2` is a named retraining ablation (§23.2).
-3. **Smoothing shifts the threshold but creates no permanent floor.** Worst-case `t* = 1/2 + 2r/pi` with `r = arccos(sqrt(1-eps))`: `0.5201` at `eps = 1e-3`, `0.5638` at `1e-2`, `0.6436` at `0.05`, `0.7048` at `0.1`. Measured `P(argmax x_t = k)` reaches `1.00000` at `t = 0.55` for `eps = 0.01` and `t = 0.60` for `eps = 0.1`. So smoothing buys a narrow band of gradient signal, not a Gumbel-style floor.
+3. **Smoothing (not implemented, §8; relevant only if used as a remedy) shifts the threshold but creates no permanent floor.** Worst-case `t* = 1/2 + 2r/pi` with `r = arccos(sqrt(1-eps))`: `0.5201` at `eps = 1e-3`, `0.5638` at `1e-2`, `0.6436` at `0.05`, `0.7048` at `0.1`. Measured `P(argmax x_t = k)` reaches `1.00000` at `t = 0.55` for `eps = 0.01` and `t = 0.60` for `eps = 0.1`. So smoothing buys a narrow band of gradient signal, not a Gumbel-style floor.
 4. **The bound is a free correctness detector.** A predicted class whose cap excludes the current state, or a state with no feasible class at all, is a defect the path itself defines — and it needs no labels, so it runs on generated samples (§14.2, §23.1).
 
 ### 14.2 Trajectories leave the path's support, and that is what the zero-margin endpoints were
@@ -739,8 +747,8 @@ All values were produced locally with `PYTHONPATH=src:src/data:src/data/batching
 | M7 | `var p_i` for `p = s^2`, `s ~ U(S^{K-1}_+)`, vs `Dir(1/2)` theory | 5 / 3 | `0.045759` vs `0.045714`; `0.088984` vs `0.088889` | — | `3e-3` at `n >= 2e5` |
 | M7 | max CDF difference vs direct `Dirichlet(1/2)` draws, `n = 4e5` | 5 / 3 | `7.5e-04` / `5.5e-04` | — | `5e-3` |
 | M7b | `sqrt(det G_FR) / prod_i p_i^{-1/2}` | 5, 3 | `1.000000000000` | — | `1e-10` |
-| M8 | `d_FR(xi_{1e-3}(e_k), 1/K)` | 5 / 3 | `2.157721` / `1.858988` | — | `1e-6` |
-| M8 | `d_FR(xi_{1e-3}(e_k), e_k)` | 5 / 3 | `0.056576` / `0.051646` | — | `1e-6` |
+| M8 | *(remedy-only, §8)* `d_FR(xi_{1e-3}(e_k), 1/K)` | 5 / 3 | `2.157721` / `1.858988` | — | `1e-6` |
+| M8 | *(remedy-only, §8)* `d_FR(xi_{1e-3}(e_k), e_k)` | 5 / 3 | `0.056576` / `0.051646` | — | `1e-6` |
 | M8 | `d_FR(e_i, e_j)`, `i != j` (diameter of `S^{K-1}_+`) | any | `pi = 3.141593` | — | `1e-6` |
 | M-B | Appendix-B `log_p(q)` vs `2 sqrt(p) * log_{sqrt p}(sqrt q)` | 5 / 3 | `4.4e-16` / `1.6e-15` | — | `1e-12` |
 | M-B | `||log_p(q)||_FR - d_FR(p,q)`; `exp_p(log_p q) - q`; `|sum_i log_p(q)_i|` | 5 / 3 | `8.9e-16`; `4.4e-16`; `9.2e-16` | — | `1e-12` |
@@ -756,7 +764,7 @@ All values were produced locally with `PYTHONPATH=src:src/data:src/data/batching
 | M20 | `max|<x, pi_x(v~)>|` | 5 | `1.3e-15` | `7.7e-07` | `1e-12` / `1e-6` |
 | M20 | `||x||-1` drift over 100 `exp` steps, no reproj / with reproj | 5 | `6.7e-15` / `2.2e-16` | `3.0e-06` / `1.2e-07` | `1e-6` f32 with reproj |
 | M21 | `P(any entry < 0)` after one velocity step at `h = 0.01` | 5 / 3 | `0.0160` / `0.0097` | — | expected clamp rate, record |
-| M22 | `E[alpha]`, `E[d_FR]`, `max alpha` for prior to `xi_{1e-3}(e_k)` | 5 | `1.1431`, `2.2863`, `1.5550 (< pi/2)` | — | `max alpha <= pi/2 + 1e-7` |
+| M22 | `E[alpha]`, `E[d_FR]`, `max alpha` for prior to `xi_{1e-3}(e_k)` (measured with the smoothed target; the vertex target is the implemented one and must be re-measured, since the angle is slightly larger) | 5 | `1.1431`, `2.2863`, `1.5550 (< pi/2)` | — | `max alpha <= pi/2 + 1e-7` |
 | M22 | same | 3 | `0.9770`, `1.9540`, `1.5524` | — | same |
 | M23 | per-variable OT: fraction of target classes changed | 5 | **`0.781`** at `B=64`, `0.625` at `B=256` | — | regression guard: `"variable"` scope must be refused |
 | M24 | per-molecule product OT (`N=9`): cost reduction | 5 | `26.7 / 33.3 / 36.9 / 37.7%` at `B = 32/64/128/256` | — | record |
@@ -766,7 +774,7 @@ All values were produced locally with `PYTHONPATH=src:src/data:src/data/batching
 | M28 | tangency residual magnitude for `||u|| ~ 3 sqrt(K)` | 5 | — | `3.3e-06` to `4.6e-06` | motivates the **relative** tolerance of §12.5 |
 | M29 | tangency residual by `t` after projection, float32 | 5 | — | `6.4e-07` at `t=0.5`; **`3.7e-05` at `t=0.99`** | a flat `1e-6` assertion fails at `t=0.99`; §12.5 |
 | M30 | identifiability: `P(argmax x_t = k)` and mean feasible classes | 5 | `0.1998`/`5.000` at `t=0`; **`1.00000`/`1.000` for `t >= 0.5`** | — | the `cos^2((1-t)pi/2)` bound is tight to 5 decimals; §14.1 |
-| M31 | smoothed threshold `t* = 1/2 + 2 arccos(sqrt(1-eps))/pi` | 5 | `0.5201` / `0.5638` / `0.6436` / `0.7048` at `eps = 1e-3 / 1e-2 / 0.05 / 0.1` | — | `1e-4`; §14.1 |
+| M31 | *(remedy-only, §8)* smoothed threshold `t* = 1/2 + 2 arccos(sqrt(1-eps))/pi` | 5 | `0.5201` / `0.5638` / `0.6436` / `0.7048` at `eps = 1e-3 / 1e-2 / 0.05 / 0.1` | — | `1e-4`; §14.1 |
 | M32 | cross-entropy floor on toy T1 at `t = 0 / 0.25 / >= 0.5` | 5 | `1.1449` / `0.5375` / **`0.0000`**; `H(pi) = 1.1441` | — | `+-0.01`; `<= 1e-3` above `1/2`; §14.4 |
 | M33 | velocity-MSE floor on T1, same `t` (`E||target||^2 = 1.4422`) | 5 | `1.0111` / `0.7856` / **`0.0000`** | — | `+-0.01`; §14.4 |
 | M34 | cross-entropy floor at uniform `t`, Fisher vs Gumbel | 5 / 3 | **`0.2677`** vs `0.5577` (T1); `0.2002` vs `0.2428` (T2) | — | the basis of invariant I14; §22.2 |
@@ -927,7 +935,7 @@ The comparison isolates the categorical path. Everything below is **identical** 
 | Evaluation | `scripts/evaluate_joint.py`: 2,000 samples, 100 steps, the same `--seed`, the same atom-count draws, the same per-chunk coordinate seeds, the same reference sets and the same noise ladder |
 
 What **differs**, and nothing else:
-1. **The categorical path for all three fields.** The prior is `U(S^{K-1}_+)` (§9), the interpolant is the sphere geodesic to `phi(xi_eps(e_k))` (§7), and the sampler update is Eq. 28 with `kappa = t` (§12). Atom types (`K = 5`), charges (`K = 3`) and bonds (`K = 5`) share one `FisherPathConfig`, as Phase 5's three fields share one `GumbelPathConfig` (§13).
+1. **The categorical path for all three fields.** The prior is `U(S^{K-1}_+)` (§9), the interpolant is the sphere geodesic to the one-hot vertex `e_k` (§7, no smoothing), and the sampler update is Eq. 28 with `kappa = t` (§12). Atom types (`K = 5`), charges (`K = 3`) and bonds (`K = 5`) share one `FisherPathConfig`, as Phase 5's three fields share one `GumbelPathConfig` (§13).
 2. **The categorical RNG stream names and seeds** (§17.4.4), needed so that checkpoints cannot be confused (§18.2).
 3. **The checkpoint metadata keys** (§17.4.6).
 4. **`logit_clamp` is applied at sampling only**, to the logits before `softmax`, and never inside the training loss. This keeps the training objective the identical cross-entropy Phase 5 minimised. Training logits are left unbounded and monitored: `max |logit|` by `t` bin per field (§23.1, R14). `logsumexp` keeps the loss finite at the measured `~66`.
@@ -951,7 +959,7 @@ The draw order is fixed, mirrors `JointMolecularPath` step for step, and is docu
 3. **The charge prior from `charge_fisher_generator`:** `sample_uniform_sphere(atom_mask, 3)`, one `K = 3` draw per real atom.
 4. **The bond prior from `bond_fisher_generator`:** `sample_uniform_sphere(upper, 5)` on the canonical pairs only. The diagonal, the lower triangle and padding draw nothing.
 
-Then, per field, the path computes the sphere state `x_t = geodesic(x_0, phi(xi_eps(e_k)), t)` on mask-selected flat tensors (C3) and feeds `p = x_t^2` to the model. For bonds it computes on `upper` and then calls `mirror_upper_triangle`. Squaring is elementwise, so mirroring before or after squaring gives bitwise the same result. Mirror the **sphere** state, so that the stored `bond_source` / `x_t` are symmetric too. `joint_model_state` already asserts bitwise bond symmetry and zero padding, and it is reused unchanged.
+Then, per field, the path computes the sphere state `x_t = geodesic(x_0, e_k, t)` on mask-selected flat tensors (C3) and feeds `p = x_t^2` to the model. For bonds it computes on `upper` and then calls `mirror_upper_triangle`. Squaring is elementwise, so mirroring before or after squaring gives bitwise the same result. Mirror the **sphere** state, so that the stored `bond_source` / `x_t` are symmetric too. `joint_model_state` already asserts bitwise bond symmetry and zero padding, and it is reused unchanged.
 
 `NoisyMolecularBatch` gains `atom_source`, `charge_source` and `bond_source`, all `Tensor | None = None`. These are the sphere-side `x_0`. The Fisher path populates them, and the Gumbel paths leave them `None`. The endpoint loss does not read them; the diagnostics read them, and OT would if it is ever enabled.
 
@@ -1012,7 +1020,7 @@ All of this is CPU-minutes on the laptop:
 
 1. **I14 floors for the new fields, on both paths, per `t` bin.** Use the context-free own-state floor at the QM9 laws from `PHASE5_PLAN.md` §5 (read the laws there; do not recompute them).
    - **Gumbel:** the floor is flat in `t`. Phase 5's own-state posterior already gives it: charge `0.0514` and bond `0.2070` on the validation draws.
-   - **Fisher:** use the §22.4 exact oracle, which holds for any `K` with one-hot targets, at `eps = 0`. Use Monte-Carlo or quadrature at `eps = 1e-3` (R22).
+   - **Fisher:** use the §22.4 exact oracle, which holds for any `K` with one-hot targets, i.e. for the implemented target.
    - Without these, the Fisher charge and bond cross-entropies cannot be read at all.
 2. **Rare-class recovery toys at the QM9 laws** (R23):
    - a single `K = 3` variable at the charge law (`-1` and `+1` at about 0.4 % and 1 %);
@@ -1113,7 +1121,7 @@ House convention: one `tests/test_<topic>.py` per topic, `unittest.TestCase` gro
 | `FisherConfigTests` | `FisherPathConfig().to_dict()` equals a literal dict and round-trips through `FisherPathConfig(**d)`; every `__post_init__` rejection fires (bad `steps`, `init`, `orthant_policy`, `network_input`, non-positive tolerances, `ot.scope` outside its set) |
 | `MapTests` | `to_simplex(to_sphere(p)) == p` to `1e-6`; both exactly zero outside the mask; `to_sphere` rejects negative input rather than clamping; `geodesic_angle` agrees with `arccos<x,y>` away from the endpoints and is `<= pi/2 + 1e-6` over 50,000 random pairs with a vertex target (M22) |
 | `AppendixBCrossCheckTests` | the simplex-side `log_p`/`exp_p` agree with the sphere route through `v = 2 sqrt(p) * w` to `1e-12` (M-B); the worst `1/sqrt(1-c^2)` over prior draws is recorded, not asserted |
-| `InterpolantTests` | `x_t|_{t=0} == x_0` and `x_t|_{t=1} == phi(xi_eps(e_k))` to M3; `max | ||x_t|| - 1 | < 1e-6` at eight times; `min` entry `> -1e-6` over a 101-point grid (M12); padding exactly zero; the state is never an exact one-hot for `t < 1` when `eps > 0` |
+| `InterpolantTests` | `x_t|_{t=0} == x_0` and `x_t|_{t=1} == e_k` to M3; `max | ||x_t|| - 1 | < 1e-6` at eight times; `min` entry `> -1e-6` over a 101-point grid (M12); padding exactly zero; the state is never an exact one-hot for `t < 1`, since the prior has no mass on a vertex almost surely |
 | `ConditionalFieldTests` | `|| u(x_t) ||` equals `geodesic_angle(x_0, x_1)` to `1e-6` **at every `t` up to `1 - 1e-6`** (M5 — this is the test the naive `log/(1-t)` fails, M6b); `|<x_t, u>| <= tangency_rtol * ||u||` (M4, M28); central-difference agreement with `dx_t/dt` to `1e-6` in float64; **and a regression guard that the clamped-projection variant is rejected** (M4b) |
 | `MarginalFieldTests` | the marginal field at a one-hot `x_hat_1` equals the conditional field for that class; linearity in the posterior; tangency; zero outside the mask; the measured map-then-mix vs mix-then-map angle is recorded (M11) |
 | `PriorTests` | exactly `mask.sum() * K` draws consumed — same state from the same seed with and without padding, and padded width does not shift the stream; zeros outside the mask; `mean p_i = 1/K` and `var p_i` to M7/M26; draws once per unordered pair for a `[B,N,N,K]` bond mask and mirrors bitwise |
@@ -1140,7 +1148,7 @@ House convention: one `tests/test_<topic>.py` per topic, `unittest.TestCase` gro
 
 `tests/test_joint_trainer.py:45-50` asserts `training_stream_seeds()` and `validation_stream_seeds()` by **exact dict equality**. §17.3 adds a third key, so those two assertions must become superset assertions plus a `fisher` check. **The honest baseline claim is therefore "150 of 151 tests unchanged, 1 amended (2 assertions)", not "151 unchanged".** The alternative — leaving `training_stream_seeds()` two-keyed and threading the Fisher seed in by another route — is worse, because it breaks the invariant that `_stream_generators` can satisfy any objective's `streams` from the config alone. The same fork applies to [`PHASE5_PLAN.md`](PHASE5_PLAN.md) §8 and should be settled once for both (§26).
 
-*Settled by Phase 5 (2026-11-26):* the test kept **exact dict equality** and was extended to four keys. It is now `tests/test_joint_trainer.py:81-88`, `test_stream_seeds_are_distinct`. A `fisher` key means extending both dicts once more, to five keys. The honest claim becomes "203 of 204 unchanged, 1 amended (2 assertions)".
+*Settled by Phase 5 (2026-11-26):* the test kept **exact dict equality** and was extended to four keys. It is now `tests/test_joint_trainer.py:81-88`, `test_stream_seeds_are_distinct`. A `fisher` key means extending both dicts once more, to five keys. The honest claim becomes "203 of 204 unchanged, 1 amended (2 assertions)". *Re-measured 2026-12-01:* the suite holds **210** tests (the 204 plus 6 time-weighting tests), so the claim is **209 of 210 unchanged, 1 amended**.
 
 ### 20.4 Must keep passing unchanged
 
@@ -1314,7 +1322,46 @@ Thresholds are stated now, before any number exists, and each is judged against 
 | **Indistinguishable because coordinate precision dominates** | **the likeliest case.** If both paths' atom stability, molecule stability and ladder sigma agree within the bootstrap interval, then stability is *uninformative* about the categorical path, and the decision falls back — by this pre-commitment — to atom-type total variation, N/O frequencies, diversity, the per-`t` cross-entropy gap to each path's own floor, the §23.1 feasibility and off-orthant diagnostics, and cost per step. Writing this down now is the point; retrofitting it after the run is how an over-claim gets published |
 | **Any molecule-stability or validity change** | report it, and attribute nothing to the categorical path without a mechanism (§3) |
 
-*Stale against the same-recipe baselines (added 2026-11-27).* The "becomes the default" thresholds above were written against B32_3M: total variation `<= 0.040` from `0.059`, N `>= 0.038`, O `>= 0.051`. The 9/256 baseline already scores 0.051 / 0.034 / 0.050, and Phase 5 scores 0.017 / 0.062 / 0.062, so Phase 5 **already meets every atom-type threshold**. As written, the rule would declare a four-field Fisher run the default without it improving anything. The "indistinguishable" row assumed molecule stability had no resolution. At four fields it does (0.3915, SE ≈ 0.011), and §1.2 names a mechanism by which the path can move it. The rule must therefore be re-set against the column the run pairs with **before** any Fisher number exists. That decision belongs to F0 and C-e, and §26 item 14 carries a proposal. The table above stays as the record of what was pre-committed against B32_3M.
+*Superseded for run 1 by §22.5.1 (2026-12-01).* *Stale against the same-recipe baselines (added 2026-11-27).* The "becomes the default" thresholds above were written against B32_3M: total variation `<= 0.040` from `0.059`, N `>= 0.038`, O `>= 0.051`. The 9/256 baseline already scores 0.051 / 0.034 / 0.050, and Phase 5 scores 0.017 / 0.062 / 0.062, so Phase 5 **already meets every atom-type threshold**. As written, the rule would declare a four-field Fisher run the default without it improving anything. The "indistinguishable" row assumed molecule stability had no resolution. At four fields it does (0.3915, SE ≈ 0.011), and §1.2 names a mechanism by which the path can move it. The rule must therefore be re-set against the column the run pairs with **before** any Fisher number exists. That decision belongs to F0 and C-e, and §26 item 14 carries a proposal. The table above stays as the record of what was pre-committed against B32_3M.
+
+### 22.5.1 Thresholds for run 1, fixed 2026-12-01 (before any Fisher number exists)
+
+**Paired comparator:** Phase 5 `checkpoints/joint/full_L9H256_B32_S93750` evaluated with `init = gumbel` (§17.4.6), same 2,000 samples, 100 steps and seeds. Values in the `Phase 5` column are the measured ones of §22.3. The `QM9` column is the reference from the same report. This section replaces the B32_3M thresholds of the table above and implements §26 item 14.
+
+**A. Improvement. Fisher "becomes the default" only if ALL of these hold, each with the paired molecule-level 95 % bootstrap interval excluding the threshold:**
+
+| Metric | Phase 5 | QM9 | Threshold |
+| --- | --- | --- | --- |
+| Bonded-only DOUBLE share | 0.019 | 0.033 | `>= 0.022` |
+| Bonded-only TRIPLE share | 0.007 | 0.015 | `>= 0.010` |
+| Molecules with a triple bond | 0.122 | 0.247 | `>= 0.165` |
+| N+ per molecule | 0.246 | 0.156 | `<= 0.234` (within 1.5x of QM9) |
+
+**B. No regression. ALL of these must hold, each against Phase 5 and judged on the paired interval:**
+
+| Metric | Phase 5 | Threshold |
+| --- | --- | --- |
+| Atom-type total variation to train | 0.017 | `<= 0.025` |
+| EDM molecule stability | 0.3915 | not worse by more than `0.02` |
+| EDM atom stability | 0.910 | not worse by more than `0.010` |
+| Paired validation coordinate MSE (fixed draws) | 0.6738 | not worse by more than `0.005` |
+| Within-count modal share | 0.2445 | in `[0.20, 0.40]` |
+| Molecules with an aromatic bond | 0.221 (QM9 0.161) | not farther from QM9 than Phase 5: `|x - 0.161| <= 0.060`. Prevents winning triple bonds by overshooting aromatic ones |
+| Radius of gyration, mean difference to the reference | -0.079 A | not worse than `-0.079 A` (Phase 5's "too compact" flaw must not grow) |
+
+**C. Outcome rows.**
+- **Fisher becomes the default:** all of A and all of B.
+- **Retained as a second, selectable path:** some of A hold, or the changes sit inside the bootstrap interval, with B intact. This is the expected outcome and is not a failure.
+- **Abandoned:** any B threshold fails *and* no A threshold holds, or the numerics cannot be made to pass in float32 at molecule scale, or the per-`t` diagnostics show the model learned only the `t > 1/2` half (cross-entropy gap to floor near zero above `1/2` and near the context-free value below it).
+- **A B-failure with an A-success** is reported as a trade-off and resolved by the user, not by this rule.
+- **Molecule stability or validity change:** reported, and attributed to the categorical path only with the per-`t` coordinate-loss evidence of §1.2 item 1 (§22.6).
+
+**D. Reading limits.**
+- One training run per path is one seed. The paired bootstrap covers sampling noise over the 2,000 molecules, **not training noise**, and the results document must say so.
+- The molecule-stability margin (`0.02`) is about 2 SE of the paired estimate (SE about 0.011). It is deliberately loose, so a null result is not read as a regression.
+- Per-field cross-entropy is never a threshold (I14). All thresholds are in sample space.
+- Rare-class counts (DOUBLE, TRIPLE, N+) are small. Report them with the interval, not as bare means.
+- These numbers are frozen. Changing one after a Fisher number exists voids the pre-commitment, and the change must be recorded as such.
 
 ### 22.6 What a Fisher run may not claim
 
@@ -1372,7 +1419,7 @@ Defaults are the baseline, one group changes at a time, selection on validation 
 
 1. **Parameterization**, (b) endpoint against (a) velocity. The toys say this is the dominant axis. (a) changes the head and the loss, so its run is a **two-variable** change against Gumbel and must also be reported against the (b) run. *Deferred 2026-12-01:* the endpoint method is the implementation (§10.3), so this ablation needs a new decision before it runs.
 2. **Source prior and time schedule together**, as the paper's own admission directs: the Gaussian-prior / endpoint / cosine variant it reports as substantially better is a *group*, and treating it as three independent switches wastes three jobs.
-3. **Smoothing `eps`** in `{0, 1e-3, 1e-2, 0.05}`. The effect is quantified in advance — it moves the identifiability threshold to `0.5201 / 0.5638 / 0.6436` (§14.1) — so it buys a narrow band of gradient signal. No exact oracle exists for `eps > 0`.
+3. ~~**Smoothing `eps`**~~ **Not implemented (decided 2026-12-01); a remedy only, §8.** Were it ever run, the values would be `{1e-3, 1e-2, 0.05}` against the unsmoothed run. The effect is quantified in advance — it moves the identifiability threshold to `0.5201 / 0.5638 / 0.6436` (§14.1) — so it buys a narrow band of gradient signal. No exact oracle exists for `eps > 0`.
 4. **OT coupling on/off**, per-molecule scope only. Pre-measured so the result can be read: squared-geodesic cost `1.4962 -> 0.8687` (`41.9%`) at `B = 64`, `1.4550 -> 0.8424` (`42.1%`) at `B = 256`, `1.4489 -> 0.8298` (`42.7%`) at `B = 1024`. The reduction is large and nearly batch-size independent; **whether it buys anything is decided by the gradient-noise ratio and the straightness metric, measured, not assumed.**
 5. **`t` sampling distribution**, uniform against biased toward `t < 1/2`, motivated directly by §14.1.
 
@@ -1401,7 +1448,7 @@ Defaults are the baseline, one group changes at a time, selection on validation 
 | R19 | **The Fisher run uses a different recipe than the Phase 4 baseline**, voiding the pairing | **Medium** | the job header states the constraint; the F4 gate checks the coordinate term matches bitwise at step 0 |
 | R20 | **A null result is read as a failure of the path** | **Medium** | §22.5's decision rule, fixed in advance |
 | R21 | **The endpoint-margin diagnostic is carried over by habit** and reads as perfect (margin exactly `1.0000` on every sample) because logits saturate | **Low-Medium** | §14.3; report it labelled as a logit-scale proxy, with feasibility and off-orthant counts as its replacements |
-| R22 | **No exact oracle for smoothed targets**, so the smoothing ablation has no exact reference | **Low** | stated in the test file; MLP-only rows, or quadrature |
+| R22 | **No exact oracle for smoothed targets**, so the smoothing remedy of §8, if ever used, has no exact reference. Not live while no smoothing is implemented | **Low** | stated in the test file; MLP-only rows, or quadrature |
 | R23 | **Charges (`K=3`) and bonds (88% `NO_BOND`) are unexercised**, and the `K=3` prior sits much closer to the vertices | **Low now, High at Phase 5** | repeat the recovery toys at `K=3` and on bond-shaped tensors, as Phase 5 already requires for Gumbel |
 | R24 | **Cost regression**: (a) adds `K` log maps per step per variable | **Low** | per-step and per-2,000-sample wall clock against the `8.1 s` baseline |
 | R25 | **Over-claiming against the paper**, whose numbers come with a different backbone, bonds, budget and split, and which reports a *different* variant as better | **Low technically, High reputationally** | §22.6 in the results document; no paper-comparison row in any headline table |
@@ -1424,7 +1471,7 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 - Every numerical guard derives from `torch.finfo(dtype)`; one test runs prior-to-decode entirely in float32 and asserts finiteness; the non-finite guard counter is 0.
 - Tangency is asserted with a relative (or `t`-dependent) tolerance justified by the measured ladder, and **exercised at `t = 0.99`**, not only at `t = 0.5`.
 - `to_sphere` / `to_simplex` round-trip to M1, are exactly zero outside the mask, and reject negative input rather than clamping.
-- The interpolant hits both endpoints to M3, stays on the unit sphere to M20, stays in the orthant to M12, and is never an exact one-hot before `t = 1` when `eps > 0`.
+- The interpolant hits both endpoints to M3, stays on the unit sphere to M20, stays in the orthant to M12, and is never an exact one-hot before `t = 1`.
 - The conditional field has constant speed `alpha` at every `t` up to `1 - 1e-6` (M5), is tangent within tolerance, and agrees with central differences in float64.
 - The Appendix-B simplex-side forms agree with the sphere route to `1e-12` (M-B) and are used nowhere on the working path.
 - The prior consumes exactly `mask.sum() * K` draws, is unaffected by padded width, matches `Dirichlet(1/2)` moments to M7/M26, and is bitwise reproducible from a seed.
@@ -1437,7 +1484,7 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 - Every run logs the full §23.1 diagnostic set, including the feasibility-violation rate, the infeasible-state rate, off-orthant events and `max |logit|` by `t` bin.
 - The full path config is serialized into every checkpoint and manifest, and a resume refuses a changed config **by field name**.
 - Cross-run comparisons use unweighted per-field terms (I13); cross-**path** comparisons use `term - floor` per `t` bin (I14); no table reports `total` across runs.
-- 150 of the 151 existing tests pass unchanged, and the one amendment is recorded (§20.3). *Baseline moved:* 203 of 204, with `test_stream_seeds_are_distinct` extended to five keys.
+- 150 of the 151 existing tests pass unchanged, and the one amendment is recorded (§20.3). *Baseline moved and re-measured 2026-12-01:* 209 of 210 unchanged, with `test_stream_seeds_are_distinct` extended to seven keys (§17.4.4).
 - The §22.5 decision rule and the §22.6 claim limits are in the results document **before** its numbers are filled in.
 - Real QM9 molecules score near the ceiling on every newly introduced metric before a single generated sample is scored with it.
 
@@ -1446,7 +1493,7 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 | Gate | What must be true | Blocks |
 | --- | --- | --- |
 | **G0** (inherited) | the Phase 4 `EVAL_ONLY=1` overfit re-score says the path, objective and sampler are sound — late-`t` coordinate loss well below `0.623` (`t in [0.8,0.9)`) and `0.453` (`[0.9,1)`), stability near the 256-molecule subset reference `0.989 / 0.961` | **all implementation work**, as it does for Phase 5. A second categorical path on an unvalidated sampler is worth less than Phase 5's two extra fields |
-| **F0** | the path specification (§5-§14) is accepted and the §10.3 run order is agreed | implementation |
+| **F0** | the path specification (§5-§14, §17.4) is accepted and the §10.3 decision is agreed. **Cleared 2026-12-01 (user)** | ~~implementation~~ nothing further |
 | **F1** (inherited) | the Phase 4 recipe is chosen | the Fisher **training run**, not the code: without a same-recipe baseline the §22 pairing has nothing to pair against |
 | **C-a** | the §22.1 preconditions C1-C4 pass and §15 is reproduced in the test suite | any toy run; a failing stream isolation makes every §22 number meaningless |
 | **F2** | 150 existing tests unchanged, the amended one, §20.1-20.2 passing, and the tiny end-to-end smoke check | cluster submission |
@@ -1461,7 +1508,7 @@ Open questions that are not yet decisions: whether a closed-form analogue of the
 - **G0:** clear, on `PHASE4_SAMPLE_QUALITY.md` §11's reading. The row's literal thresholds were not met (§1.2).
 - **F1:** settled, 9/256 at 93,750 steps.
 - **Phase 5 coverage:** exists, and is trained and scored.
-- **Still open: F0** (this plan's acceptance, including §26 items 13 and 14), and everything downstream of it.
+- **F0: cleared 2026-12-01** (acceptance, including §26 items 13 and 14). What is open now is the work behind the stage gates C-a, C-b, F2, F4 and C-e.
 - **Inherited:** G8 is not met by the Gumbel baseline (charge-aware atom stability 0.898).
 
 Implementation order, each step independently testable: the path module (§17.1) → the `base.py` prior → the joint path → the objective → the trainer seeds → the sampler → the scripts → the jobs. Parameterization (a) is deferred and not implemented (§10.3, decided 2026-12-01). Charges and bonds come after Phase 5 exists for the Gumbel path, so the two paths are always compared at equal field coverage. *Superseded for run 1 (2026-12-01):* Phase 5 exists and run 1 is four-field, so the order is §17.4.9's.
@@ -1470,7 +1517,7 @@ Implementation order, each step independently testable: the path module (§17.1)
 
 1. ~~**Run order and parameterization scope.** §10.3 pre-commits to (b) as run 1 for comparison cleanliness, the free inference-field ablation before it, and (a) as run 2. The alternative is to go straight to (a) on the toy evidence and accept a two-variable comparison against Gumbel. Recommendation: **the pre-committed order**, because it keeps one clean one-variable run on the record.~~ **Settled 2026-12-01 (user):** the training method is the endpoint parameterization (b). (a) is deferred, not run 2 (§10.3).
 2. **Network input: `simplex` (`p = s^2`) or `sphere` (`s`)?** Recommendation: **`simplex`**, to keep the Phase 4 input semantics identical. Recorded in the checkpoint either way.
-3. **Smoothing `eps`.** Recommendation: **`1e-3`**, with `0` retained as the literal-Algorithm-1 baseline. Note there is no exact oracle for `eps > 0` (§22.4).
+3. ~~**Smoothing `eps`.** Recommendation: `1e-3`, with `0` retained as the literal-Algorithm-1 baseline.~~ **Settled 2026-12-01 (user): no smoothing.** `eps = 0`, the literal Algorithm 1. Smoothing is recorded in §8 only as a possible remedy.
 4. **Orthant and off-support policies.** Both are first-class sampler decisions, not rounding cleanup (§14.2, §23.1). Recommendation: **`project` for both**, counted and reported, with `none` available as a diagnostic.
 5. **Logit clamp.** Recommendation: **`+-15`**, measured to cost essentially nothing while the zero floor leaves logits otherwise unbounded (§14.3).
 6. **Stream name and seed offsets.** Recommendation: `fisher`, with offsets distinct from the existing four and from Phase 5's proposed ones. Effectively one-way, since the layout is recorded in `rng_state` and `training_config`. *Taken as of 2026-11-27:* training `+101 / +211 / +307 / +401 / +601 / +701`, validation `+503 / +607 / +709` (§17.3).
@@ -1499,6 +1546,8 @@ Implementation order, each step independently testable: the path module (§17.1)
     - within-count modal share in `[0.20, 0.40]`.
 
     The "retained" and "abandoned" rows keep their structure. Recommendation: adopt this form. The exact numbers are the user's call, and they must be fixed before the run.
+
+    **Settled 2026-12-01 (user):** adopted and written as **§22.5.1**, with two additions: an aromatic-bond rule and a radius-of-gyration rule, since Phase 5 overshoots aromatic bonds and is too compact. The N+ threshold is `<= 0.234`.
 15. **New, 2026-12-01: pairing under upstream's loss settings.** §10.4 adopts upstream's loss weights and time weighting for Fisher runs. The existing Gumbel baselines (Phase 4 9/256 and Phase 5) used weights `1.0` and no time weighting, so against them a Fisher run changes three things. Options:
     - **(a)** Train a matched Gumbel baseline at the same recipe with `--coord-weight 3 --atom-weight 0.4 --charge-weight 1 --bond-weight 2 --time-weighting flowmol`. That is one more 93,750-step 9/256 cluster run, and the code supports it today.
     - ~~**(b)** Compare against the existing baselines and label the result a three-variable change.~~ *Ruled out 2026-12-01 (user):* the comparison must differ in the categorical path only.
