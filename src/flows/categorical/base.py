@@ -14,6 +14,8 @@ the two directed slots are always exact copies, never independent draws.
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -94,7 +96,7 @@ def mirror_upper_triangle(x: torch.Tensor, upper_mask: torch.Tensor) -> torch.Te
 
 
 # --------------------------------------------
-# Gumbel noise
+# G: Gumbel noise
 # --------------------------------------------
 
 def sample_gumbel(
@@ -125,6 +127,73 @@ def sample_gumbel(
     gumbel = torch.zeros((*mask.shape, num_classes), dtype=dtype, device=mask.device)
     gumbel[mask] = draws
     return gumbel
+
+
+# --------------------------------------------
+# F: Uniform draws on the positive orthant of the unit sphere
+# --------------------------------------------
+
+def sample_uniform_sphere(
+    mask: torch.Tensor,
+    num_classes: int,
+    *,
+    dtype: torch.dtype = torch.float32,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """One uniform draw on ``S^{K-1}_+`` per masked variable; zeros elsewhere.
+
+    ``s = h / ||h||`` with ``h_i = sqrt(2) * erfinv(U_i)``, ``U ~ Uniform(0,1)^K``,
+    so ``h`` is ``K`` i.i.d. half-normals and ``s`` is uniform on the positive
+    orthant of the unit sphere.  
+    
+    Why does this correspond to a Dirichlet distribution?
+    On the simplex, ``p = s**2`` is exactly ``Dirichlet(1/2, ..., 1/2)``, the Jeffreys prior and the Fisher-Rao volume
+    measure (Fisher-Flow §3.2 / §3.5, ``md/FISHER_FLOW_IMPLEMENTATION.md`` §9).
+
+    Mirrors :func:`sample_gumbel`'s draw-count contract: exactly
+    ``mask.sum() * K`` uniforms in one call, in row-major order of the masked
+    entries, so padding, diagonal pairs, lower-triangle bond slots and padded
+    width consume nothing.  The inverse-CDF route is used instead of ``randn``
+    because ``randn`` consumes the CPU normal stream in cached pairs.
+    """
+    if mask.dtype != torch.bool:
+        raise ValueError("mask must be bool")
+    if not isinstance(num_classes, int) or num_classes < 2:
+        raise ValueError("num_classes must be an integer of at least 2")
+    
+    count = int(mask.sum())
+    
+    # "inverse transform sampling method": To generate random numbers following a particular distribution, you can:
+    #   1. Generate a uniform random number between 0 and 1.
+    #   2. Apply the inverse cumulative distribution function (inverse CDF) of your desired distribution.
+    
+    # 1) Generate num_classes-independent uniform random variables
+    uniform = torch.rand((count, num_classes), dtype=dtype, device=mask.device, generator=generator)
+    
+    # 2) Transform uniform variables into half-normal variables (positive-only Normal Distribution)
+    # using the .erfinv based on the "inverse transform sampling method".
+    # For a half-normal distribution, a convenient experssion is: sqrt{2} * erf^{-1}(U)
+    half_normal = torch.erfinv(uniform.clamp(0.0, 1.0 - 2.0**-24)) * math.sqrt(2.0)
+    
+    # 3) Compute the norm
+    norm = half_normal.norm(dim=-1, keepdim=True)
+    if count and bool((norm == 0).any()):
+        raise FloatingPointError("all-zero half-normal draw; cannot normalize onto the sphere")
+    
+    # 4) Apply mask and normalize every categorical value => Project them onto the unit sphere
+    state = torch.zeros((*mask.shape, num_classes), dtype=dtype, device=mask.device)
+    state[mask] = half_normal / norm
+    
+    return state
+
+
+def sphere_violation(s: torch.Tensor, mask: torch.Tensor) -> tuple[float, float]:
+    """Return ``(most negative entry, largest | ||s||_2 - 1 |)`` over masked variables."""
+    validate_categorical(s, mask, "s")
+    if not bool(mask.any()):
+        return 0.0, 0.0
+    real = s[mask]
+    return float(real.min().clamp_max(0.0)), float((real.norm(dim=-1) - 1.0).abs().max())
 
 
 # --------------------------------------------
@@ -238,7 +307,9 @@ __all__ = [
     "mirror_upper_triangle",
     "project_to_simplex",
     "sample_gumbel",
+    "sample_uniform_sphere",
     "simplex_violation",
+    "sphere_violation",
     "uniform_state",
     "upper_pair_mask",
     "validate_categorical",

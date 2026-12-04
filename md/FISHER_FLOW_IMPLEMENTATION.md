@@ -577,6 +577,8 @@ which the existing cross-entropy head supplies exactly at `O(K)` per variable, w
 
 Keep Eq. 28 as the declared paper-faithful default and the mixture field as a named inference variant. It needs no retraining — it is an inference-time choice on the same checkpoint, exactly like `init` in the Gumbel doc — so both are reported as a pair from one run.
 
+*Added 2026-12-04:* on the toys `mixture_logs` is closer to the target laws than Eq. 28 (§28.5), and it may achieve better results on molecules, which is not yet measured. Eq. 28 stays the default (§28.6).
+
 ### 12.3 Decoder
 
 §3.2 offers both "sampling using the mapped categorical" and "greedily by simply selecting the closest vertex of the probability simplex". Nearest vertex in `d_FR` is `argmax_i <x_1, e_i> = argmax_i x_{1,i} = argmax_i p_{1,i}`, so greedy decoding **is** `base.argmax_decode(p)` with no change. Default `decoder: "argmax"`, matching the Gumbel baseline so the two paths share a decoder; `decoder: "categorical"` is a named ablation reported as a pair from one checkpoint.
@@ -1570,6 +1572,153 @@ Implementation order, each step independently testable: the path module (§17.1)
 - **Derived here, not taken from the paper.** Three results in this plan are not in the paper and were derived and verified while writing it, so they carry no external authority and **no priority claim**: the identifiability threshold at `t = 1/2` with the tight `cos^2((1-t) pi/2)` bound (§14.1); the closed-form exact posterior used as the Tier-4 oracle (§22.4); and the localization of the endpoint parameterization's bias to `t < 1/2` as a mean-of-logs against log-of-mean discrepancy (§10.3). None has been checked against the literature. The threshold also follows analytically: `p_{t,k} >= cos^2((1-t) pi/2)` because the geodesic scales the polar angle about `e_k` by `(1-t)`, and two classes can satisfy that bound at once only when `2 cos^2((1-t) pi/2) <= 1`, i.e. `t <= 1/2`.
 - **Baseline values.** Every Gumbel-baseline number in §22.3 is quoted from this project's own records — [`PHASE4_JOINT_EVALUATION.md`](PHASE4_JOINT_EVALUATION.md), [`PHASE4_SAMPLE_QUALITY.md`](PHASE4_SAMPLE_QUALITY.md) and [`GUMBEL_SAMPLER_INITIALIZATION.md`](GUMBEL_SAMPLER_INITIALIZATION.md) — and was traced back to its source document rather than restated from memory. None of it was recomputed here.
 - **Measurement environment.** All measured values in §8.2, §9, §11, §12, §14, §15 and §22.4 were produced on this laptop with the project venv (Python 3.9, torch 2.3.1, scipy 1.13.1, CPU), in seconds to minutes, with no training runs and no EGNN forward passes. The §22.4 Fisher rows are a **throwaway prototype**, not the implementation: they are the reference values the implementation's tests must reproduce, and one cell of the table is explicitly marked invalid with its diagnosis. The scripts live in the session scratchpad and are not part of the repository, so **anything worth keeping must be re-created as a test or a `scripts/verify_fisher_flow.py` check** — that re-creation is gate C-a/C-b, not an optional tidy-up.
+
+## 28. Implementation record (2026-12-03): §17.4.9 steps 1-3 and gate C-b
+
+### 28.1 What exists
+
+| File | Content |
+| --- | --- |
+| `src/flows/categorical/fisher_rao_flow.py` | Replaces the stub. `FisherPathConfig` (§13, plus a nested frozen `FisherOTConfig`), the sphere maps, `geodesic_angle` / `log_map` / `exp_map` / `geodesic` / `geodesic_velocity`, `project_tangent`, `project_to_orthant`, the Appendix-B pair as private verification-only functions, and `FisherRaoPath`: prior, interpolant, both conditional-field forms, both inference fields, Eq. 28 step, cap feasibility and projection, the exact oracle likelihood (`class_log_likelihood`, with a declared off-support fallback), and a standalone sampler with `mirror_pairs` for bond tensors |
+| `src/flows/categorical/base.py` | `sample_uniform_sphere` (§9.2) and `sphere_violation`. Nothing existing changed |
+| `tests/test_fisher_flow.py` | 57 tests, the §20.1 classes plus the bond-shaped test of §17.4.7 item 3 |
+| `scripts/verify_fisher_flow.py` | Gate C-b: numerical records, T1/T2, and the rare-class laws on both paths. `--cases` selects a subset. Output `outputs/fisher/fisher_synthetic_verification.json` (gitignored, R27) |
+
+Suite: **267 tests, OK**: the 210 existing tests unchanged, plus 57 new. `gumbel_flow.py`, `GumbelPathConfig`, `JointSamplerConfig`, the joint path, the objectives, the trainer and the sampler are untouched. Steps 4-11 are not started.
+
+### 28.2 Departures from this specification, each **[adaptation]**
+
+1. **`log_map` re-orthogonalizes `perp` once** (Gram-Schmidt run twice). Without it, float32 relative tangency of `log_x(y)` reached `3e-4` at `c = 0.99` and `2e-2` at `c = 0.999` (`K = 3`), which would trip the `1e-5` assertion inside the sampler. That is the M29 effect. With it, the relative tangency is `~1e-7` (f32) and `~3e-16` (f64) at every `c`. No inner product is clamped, so Trap 1 does not apply.
+2. **The sampling-time `logit_clamp` caps logit *gaps* to the top class at `2 x 15`, not each logit at `+-15`** (`FisherRaoPath.sampling_probabilities`). This amends §17.4.1 item 4. The literal elementwise clamp is not invariant to the shift softmax ignores. A trained T1 MLP (held-out CE 0.2756 against a Bayes floor of 0.2651, raw logits up to 164) sampled with TV `0.18-0.23`, a `44 %` infeasible-state rate and `10 %` feasibility violations, because `[164, 100, -50]` clamps to a 50/50 posterior. With the gap cap the same checkpoint gives TV `0.070`. The elementwise clamp also explained the erratic `allow + prior` oracle row (`0.12` / `0.33` at `N = 200 / 500`): its `e^-15` floor parks `x_hat_1` about `1e-3` rad off the vertex, more than the feasibility tolerance, so late states left their shrinking caps. Training is unaffected either way. M39's "clamping costs nothing" was a training-side measurement and does not cover this.
+3. **The Eq. 28 update is evaluated as `slerp(x, x_hat_1, c)`.** This equals `exp_x(c log_x(x_hat_1))` and is exact at `c = 1`, so decode agreement is exactly 1. The coefficient comes from the integer grid (`1/(N-n)`), so the last one is exactly `1.0` in float64 too.
+4. **Under Eq. 28 the orthant is never left, except by rounding.** The update is a geodesic between two orthant points, and the `mixture_logs` field did not exit either (20,000 random draws at `c` up to 1). M38's "8,055 endpoint-MLP events" therefore cannot recur in this implementation. The orthant policy and its counters are still in place and tested on states that start outside.
+5. **`off_support_policy` implements `project` and `allow`, not `reflect`.** `project` moves a state with no feasible class onto the boundary of its nearest cap. With the oracle it is identical to the `nearest` fallback.
+6. **`FisherOTConfig(enabled=True)` raises `NotImplementedError`.** Per-variable scope is refused with M23's numbers.
+7. **No Fisher `init` knob (§22.2).** `initial_state` accepts `init=None` or `"uniform_sphere"` only, and `FisherSamples.init` records the prior name.
+8. **Non-finite states raise rather than being counted**, as on the Gumbel path. A completed run therefore has a non-finite count of 0 by construction.
+
+### 28.3 Gate C-b results (20,000 samples, `outputs/fisher/fisher_synthetic_verification.json`)
+
+Oracle rows sample in float64. A float32 sampler projects states onto a cap boundary that a float64 oracle can read as just outside it. MLP rows sample in float32, except the Gumbel MLP rows (see the next paragraph).
+
+**Gumbel MLP rows.** The first full run died on the Gumbel MLP rows of the bond law. `GumbelSoftmaxPath.euler_step`'s absolute float32 tangency bound (`1e-6`) fired at `1.013e-06` on correct code. That is R13 / §12.5, observed on the *Gumbel* side. `gumbel_flow.py` is frozen, so the script runs those rows in float64 and says so in the JSON.
+
+**Monte-Carlo floors and numerical records.**
+- Monte-Carlo TV floor: T1 `0.0047`, T2 `0.0078`.
+- M22, re-measured for the implemented vertex target (300k draws): mean `alpha` `1.1673` (`K=5`) and `1.0006` (`K=3`); max `alpha` `1.570794`, below `pi/2`.
+- M30 at `t = 0.5`: `P(argmax = k) = 1`, one feasible class, and `min p_{t,k} = 0.500002` against the bound `0.5`.
+- M11 without smoothing: `14.5 deg` (`K=5`) and `12.9 deg` (`K=3`).
+
+| Toy | Quantity | N=25 | 50 | 100 | 200 | 500 | §22.4 prototype |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | oracle TV | 0.0793 | 0.0772 | 0.0767 | 0.0762 | 0.0759 | 0.0785 / 0.0751 / 0.0735 / 0.0734 |
+| T1 | trained MLP TV | 0.0720 | 0.0703 | 0.0702 | 0.0699 | 0.0700 | 0.0837 / 0.0783 / 0.0756 / 0.0742 |
+| T2 | oracle TV | 0.1932 | 0.1681 | 0.1574 | 0.1508 | 0.1464 | 0.2054 / 0.1725 / 0.1588 / 0.1520 |
+| T2 | trained MLP TV, 27/27 outcomes | 0.2102 | 0.1906 | 0.1859 | 0.1870 | 0.1886 | invalid (NaN) in the prototype; Gumbel MLP record 0.131 |
+
+- **Floors.** T1: `1.1455 / 0.5382 / 0 / 0` at `t = 0 / 0.25 / 0.5 / 0.75`, uniform `t` `0.2653`. T2: `0.9445 / 0.3732 / 0 / 0`, uniform `t` `0.2012`. Both reproduce §14.4.
+- **T1 MLP.** Held-out CE `0.2756` against Bayes `0.2651`. The max training logit reached `164` and was still unbounded (R14).
+- **T2 MLP.** This is the cell the prototype lost to the guard-constant underflow. It now runs finite in float32 (C4) and is worse than the Gumbel MLP record. That is the predicted endpoint bias (R1), not a defect.
+
+**Rare-class recovery at the QM9 laws (§17.4.7 item 2), generated frequency at `N = 100`.** The other step counts are within `0.003` of these.
+
+| Law | Class | Law value | Fisher oracle | Fisher MLP | Gumbel oracle | Gumbel MLP |
+| --- | --- | --- | --- | --- | --- | --- |
+| charge | -1 | 0.0039 | 0.0286 | 0.0351 | **0** | **0** |
+| charge | 0 | 0.9854 | 0.9176 | 0.9022 | 1.0000 | 1.0000 |
+| charge | +1 | 0.0107 | 0.0538 | 0.0627 | **0** | **0** |
+| bond | NO_BOND | 0.8820 | 0.7778 | 0.7827 | 0.9219 | 0.9913 |
+| bond | SINGLE | 0.1068 | 0.1707 | 0.1680 | 0.0782 | 0.0087 |
+| bond | DOUBLE | 0.0038 | 0.0181 | 0.0162 | **0** | **0** |
+| bond | TRIPLE | 0.0018 | 0.0103 | 0.0119 | **0** | **0** |
+| bond | AROMATIC | 0.0056 | 0.0233 | 0.0213 | **0** | **0** |
+
+TV at `N = 100`:
+- charge: Fisher `0.068` (oracle) / `0.083` (MLP), against Gumbel `0.015` / `0.015`;
+- bond: Fisher `0.104` / `0.099`, against Gumbel `0.040` / `0.109`.
+
+**I14 floors, per `t` bin `[0,0.1) .. [0.9,1)`:**
+- Fisher charge: `0.0772, 0.0646, 0.0465, 0.0278, 0.0069, 0, 0, 0, 0, 0` (uniform `t` `0.0225`).
+- Fisher bond: `0.3623, 0.2676, 0.1663, 0.0671, 0.0089, 0, ...` (uniform `t` `0.0881`).
+- Gumbel: flat at `0.0499` (charge) and `0.1899` (bond). The charge value agrees with Phase 5's own-state `0.0514`.
+
+### 28.4 Reading: the stop gate of §17.4.9 step 3 is not triggered
+
+- **The stop condition is not met.** It was "the Fisher endpoint path also generates 0 for the ≲1 % classes", and it does not. Every rare charge and bond class is generated by the oracle and by the trained MLP at every step count. The Gumbel path generates none of them, which reproduces `PHASE5_PLAN.md` §12.5. Run 1's main hypothesis therefore survives the toy.
+- **New risk R29 (Medium): context-free, the Fisher endpoint sampler over-generates rare classes by 4-7x.** The marginal TV is therefore *worse* than Gumbel's: `0.068` against `0.015` on charge. The direction is what §10.3's mix-then-map bias predicts. `x_hat_1 = sqrt(p_hat)` lifts a `0.004` probability to `0.063` on the sphere, and the bias is confined to `t < 1/2`, where the context-free posterior is the law.
+- **A trained molecular head with context is confident earlier**, which should shrink the overshoot. That is a hypothesis, not a measurement.
+- **R29 bears directly on §22.5.1:**
+  - It favours A: DOUBLE `>= 0.022`, TRIPLE `>= 0.010`.
+  - It threatens A's N⁺ ceiling (`<= 0.234`) and B's aromatic rule (`|x - 0.161| <= 0.060`).
+  - These are frozen thresholds and are not changed here. Read the four-field run's N⁺ and aromatic rows with R29 in mind.
+### 28.5 The inference-field ablation on the toys: the endpoint bias is in Eq. 28, not in training
+
+The verification script now samples every Fisher case under both inference fields, from the same oracle and the **same trained MLP checkpoint**: `inference_field = "mixture_logs"` is the map-then-mix marginal field of §12.2. Settings: 20,000 samples, oracle in float64, MLP in float32.
+
+| Case | Denoiser | N=25 | 50 | 100 | 200 | Eq. 28, same denoiser, N=200 | Reference at N=200 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 TV | oracle | 0.0170 | 0.0101 | 0.0063 | 0.0048 (0.0038 at 500) | 0.0762 | velocity (a) oracle prototype 0.0054 |
+| T1 TV | trained MLP | 0.0113 | 0.0093 | 0.0094 | 0.0102 | 0.0699 | velocity (a) MLP prototype 0.0081 |
+| T2 TV | oracle | 0.0666 | 0.0352 | 0.0189 | 0.0131 (0.0101 at 500) | 0.1508 | velocity (a) oracle prototype 0.0120 |
+| T2 TV | trained MLP | 0.0984 | 0.0770 | 0.0681 | 0.0660 | 0.1870 | Gumbel MLP record 0.131 |
+| charge TV | oracle | 0.0003 | 0.0004 | 0.0003 | 0.0003 | 0.068 | Gumbel 0.015 |
+| charge TV | trained MLP | 0.0183 | 0.0199 | 0.0212 | 0.0225 | 0.086 | Gumbel 0.015 |
+| bond TV | oracle | 0.0100 | 0.0068 | 0.0051 | 0.0045 | 0.104 | Gumbel 0.040 |
+| bond TV | trained MLP | 0.0173 | 0.0139 | 0.0127 | 0.0120 | 0.101 | Gumbel 0.109 |
+
+Generated frequencies at `N = 200` under `mixture_logs`:
+
+| Law | Class order | Law | Oracle | Trained MLP |
+| --- | --- | --- | --- | --- |
+| charge | -1 / 0 / +1 | `0.0039 / 0.9854 / 0.0107` | `0.0037 / 0.9853 / 0.0110` | `0.0121 / 0.9629 / 0.0251` |
+| bond | NO_BOND / SINGLE / DOUBLE / TRIPLE / AROMATIC | `0.8820 / 0.1068 / 0.0038 / 0.0018 / 0.0056` | `0.8839 / 0.1023 / 0.0047 / 0.0021 / 0.0071` | `0.8712 / 0.1057 / 0.0081 / 0.0051 / 0.0101` |
+
+The oracle's infeasible-state rate is `<= 1e-3`.
+
+**The trained MLP closes most of the gap, not all of it.**
+- It still over-generates the rare classes, by 2-3x (charge) and 2-3x (bond, DOUBLE / TRIPLE / AROMATIC).
+- That compares with 5-9x under Eq. 28.
+- The oracle under the same field is exact, so what remains is the MLP's rare-class calibration at early `t` (held-out CE above Bayes by `0.0018` on charge and `0.0053` on bond). It is not the field.
+
+Reading:
+- **This matches the velocity parameterization within Monte-Carlo noise**, at every step count, and it falls with `N`. That is expected: with an exact posterior, the map-then-mix field *is* the marginal of the conditional field, which is what velocity regression converges to. The cross-entropy head already supplies that posterior.
+- **So the §10.3 / R1 plateau and R29's rare-class overshoot belong to Eq. 28's mix-then-map inference field, not to the endpoint training.** The decided training method (b) loses nothing on the toys if it is sampled with `mixture_logs`.
+- **This makes the §23.2 inference-field ablation the first measurement to take on run 1's checkpoint**, as already planned. It needs no retraining.
+- ~~**Not decided here.** Whether `mixture_logs` should become run 1's *reported* sampler, rather than a paired ablation, changes the pre-committed comparison (§22.5.1 was set against Eq. 28 as the paper-faithful default). That is the user's call, and it must be made before any Fisher number exists.~~ **Decided 2026-12-04 (user): `eq28` stays the default** (§28.6).
+- **The trained-MLP rows confirm it.** The same checkpoint improves about 3-8x in total variation (`N = 200`) on every toy when only the inference field changes. On the bond law it beats both Gumbel rows, and on T2 it beats the Gumbel MLP by 2x. On charge it is still behind Gumbel's TV, because Gumbel generates *no* charged atoms (TV `0.015`) while the MLP overshoots them.
+- **A further departure, recorded as [adaptation]:** the `mixture_logs` direction is projected onto the tangent space once after summing. Each vertex log is tangent to rounding, but the weighted sum nearly cancels for a diffuse posterior, and float32 relative tangency then reached `1.7e-05`.
+
+### 28.6 `mixture_logs` may achieve better results; `eq28` stays the default (2026-12-04)
+
+**Decision (user).**
+- `eq28` remains the default (`FisherPathConfig.inference_field = "eq28"`) and run 1's primary sampler. §22.5.1 is judged on the `eq28` samples, with its thresholds unchanged.
+- `mixture_logs` is sampled from the **same checkpoint** and reported beside `eq28`. It needs no retraining.
+
+**Claim: `mixture_logs` may achieve better results than `eq28`.** This is a hypothesis for run 1, supported by the toys only. It has not been measured on molecules.
+
+**Support.** Generated frequencies at `N = 200`, 20,000 samples, from `outputs/fisher/fisher_synthetic_verification.json`. The total variation values are in the §28.5 table.
+
+| Class | Law | `eq28`, oracle | `mixture_logs`, oracle | `eq28`, trained MLP | `mixture_logs`, trained MLP |
+| --- | --- | --- | --- | --- | --- |
+| charge -1 | 0.0039 | 0.0286 | 0.0037 | 0.0363 | 0.0121 |
+| charge 0 | 0.9854 | 0.9170 | 0.9853 | 0.8998 | 0.9629 |
+| charge +1 | 0.0107 | 0.0544 | 0.0110 | 0.0640 | 0.0251 |
+| NO_BOND | 0.8820 | 0.7777 | 0.8839 | 0.7812 | 0.8712 |
+| SINGLE | 0.1068 | 0.1718 | 0.1023 | 0.1694 | 0.1057 |
+| DOUBLE | 0.0038 | 0.0177 | 0.0047 | 0.0164 | 0.0081 |
+| TRIPLE | 0.0018 | 0.0099 | 0.0021 | 0.0120 | 0.0051 |
+| AROMATIC | 0.0056 | 0.0230 | 0.0071 | 0.0212 | 0.0101 |
+
+- With the exact posterior, `mixture_logs` recovers every law closely, while `eq28` over-generates the rare classes about 4-7x.
+- With the same trained MLP, `mixture_logs` lowers total variation on all four toys: T1 `0.070 -> 0.010`, T2 `0.187 -> 0.066`, charge `0.086 -> 0.023`, bond `0.101 -> 0.012`.
+
+**Limits of the claim.**
+- It does not beat Gumbel on every toy: on charge, the trained MLP under `mixture_logs` has total variation `0.023` against Gumbel's `0.015`.
+- The two fields differ only where the posterior is spread over several classes (§10.3). A molecular head that is confident early would shrink the gain.
+- Closer toy laws do not imply passing §22.5.1. Generating fewer rare classes than `eq28` could help the N+ ceiling and the aromatic rule, and could make the DOUBLE and TRIPLE floors harder to reach.
+- A `mixture_logs` result does not change the §22.5.1 outcome row. Report both samplers whichever scores better.
+
+**Needed to report both.** The Fisher sampler branch (§17.4.9 step 7) must honour `inference_field`; the per-step formula of §17.4.5 describes `eq28` only. The evaluator (step 8) must be able to sample one checkpoint under each value.
 
 ## Guardrails
 
