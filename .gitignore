@@ -65,6 +65,12 @@ tensorboard/
 # ==============================
 /md/MODEL_INTERFACE_SPEC.md
 /md/NEXT_STEPS_FOR_MODEL_IMPLEMENTATION.md
+/CLAUDE.md
+
+# ==============================
+# Reference papers
+# ==============================
+/PDF papers/
 
 !checkpoints/release/
 !checkpoints/release/*.pt
