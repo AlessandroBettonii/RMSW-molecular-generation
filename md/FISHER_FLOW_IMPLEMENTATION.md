@@ -1158,7 +1158,7 @@ All of `tests/test_gumbel_flow.py` (including the paper-reproduction classes pin
 
 ## 21. Slurm jobs
 
-*For run 1, the jobs are `jobs/fisher_train_full.slurm` and `jobs/fisher_eval.slurm` (§17.4.6), copied from the Phase 5 jobs. The coordinate + atom jobs below are optional.*
+*For run 1, the jobs are `jobs/fisher_train_full.slurm` and `jobs/fisher_eval.slurm` (§17.4.6), copied from the Phase 5 jobs. The coordinate + atom jobs below are optional.* *Both written 2026-12-05 (§28.9).*
 
 Follow the existing conventions of `jobs/joint_train_scaled.slurm`: the same account, partition, GPU count and CPU count, `set -euo pipefail`, the project directory, the module load followed by `source .venv/bin/activate`, env-var settings so one file covers a grid, auto-resume from `last.pt`, and **`STEPS` fixed per `NAME`** because the warmup-cosine schedule is built from it and restored from the checkpoint.
 
@@ -1173,7 +1173,7 @@ Expected wall clock: **the same as the Phase 4 run for the same recipe.** Parame
 
 Before any submission, run the tiny end-to-end check on the laptop — a one-epoch fit on a few dozen molecules plus one sample-and-decode. That is seconds of CPU and is explicitly allowed; everything heavier goes to the cluster as a job.
 
-Artifacts flow cluster to git to laptop. `logs/`, `outputs/` and `*.pt` are gitignored and need `git add -f`; checkpoints run about 11 bytes per parameter, so a 4/128 checkpoint at roughly 12 MB is pushable and a 9/256 one at roughly 95 MB must not be, against GitHub's 100 MiB limit.
+Artifacts flow cluster to git to laptop. `logs/`, `outputs/` and `*.pt` are gitignored and need `git add -f`; checkpoints run about 11 bytes per parameter, so a 4/128 checkpoint at roughly 12 MB is pushable and a 9/256 one at roughly 95 MB must not be, against GitHub's 100 MiB limit. *Corrected 2026-12-05:* measured, a 9/256 four-field checkpoint is 105.8 MB (12 bytes per parameter: weights and two Adam moments), above the limit (§28.9).
 
 ## 22. Comparison protocol against the Gumbel baseline
 
@@ -1584,7 +1584,7 @@ Implementation order, each step independently testable: the path module (§17.1)
 | `tests/test_fisher_flow.py` | 57 tests, the §20.1 classes plus the bond-shaped test of §17.4.7 item 3 |
 | `scripts/verify_fisher_flow.py` | Gate C-b: numerical records, T1/T2, and the rare-class laws on both paths. `--cases` selects a subset. Output `outputs/fisher/fisher_synthetic_verification.json` (gitignored, R27) |
 
-Suite: **267 tests, OK**: the 210 existing tests unchanged, plus 57 new. `gumbel_flow.py`, `GumbelPathConfig`, `JointSamplerConfig`, the joint path, the objectives, the trainer and the sampler are untouched. Steps 4-11 are not started. *Steps 4-5 landed 2026-12-04 (§28.7); steps 6-8 landed 2026-12-04 (§28.8).*
+Suite: **267 tests, OK**: the 210 existing tests unchanged, plus 57 new. `gumbel_flow.py`, `GumbelPathConfig`, `JointSamplerConfig`, the joint path, the objectives, the trainer and the sampler are untouched. Steps 4-11 are not started. *Steps 4-5 landed 2026-12-04 (§28.7); steps 6-8 landed 2026-12-04 (§28.8); steps 9-10 landed 2026-12-05 (§28.9).*
 
 ### 28.2 Departures from this specification, each **[adaptation]**
 
@@ -1781,7 +1781,99 @@ Not yet wired: the trainer has no `fisher` / `charge_fisher` / `bond_fisher` see
 - The Phase 4 `last.pt` passes `_check_resume_objective`, `_check_resume_model` and the weight load under the changed trainer. Its RNG restore fails on CPU because the generator states were written on CUDA. That predates this change and is not a regression.
 - Script smoke check, CPU, seconds: a two-step `--path fisher --fields all` fit on 32 molecules, then one `evaluate_joint.py` pass on it with both inference fields. Both ran end to end, with bond asymmetry 0.0 and decode agreement 1.0 under `eq28`. Outputs were not kept. This is not the step 10 record, which should be run and recorded as such.
 
-Not started: steps 9 (jobs), 10 and 11.
+Not started: steps 9 (jobs), 10 and 11. *Steps 9-10 landed 2026-12-05 (§28.9).*
+
+### 28.9 Implementation record (2026-12-05): §17.4.9 steps 9-10
+
+#### Step 9: the jobs
+
+| File | Content |
+| --- | --- |
+| `jobs/fisher_train_full.slurm` | `jobs/joint_train_full.slurm` with `--path fisher`. Its defaults are the Phase 5 recipe (`STEPS=93750 LAYERS=9 HIDDEN=256 BATCH=32 LR=1e-4`), and it passes `--seed 0`. It has no loss-weight or time-weighting variable. `NAME` defaults to `fisher_full_L9H256_B32_S93750`. Same account, partition, GPU and CPU count, 12 h, auto-resume from `last.pt`. The header states that every default must equal Phase 5's or the pairing is void |
+| `jobs/fisher_eval.slurm` | `jobs/joint_eval.slurm` for Fisher checkpoints. It passes `--num-samples 2000 --steps 100 --batch-size 500 --seed 0`, `--inits uniform_sphere` and `--inference-fields eq28 mixture_logs`, with the release coordinate checkpoint as the reference. Output: `outputs/fisher/<NAME>_eval.json` and `<NAME>_samples.pt`. Time limit 20 min (Phase 5's evaluation took 3 min, with two 44 s samplings) |
+
+The existing jobs are not edited.
+
+**Departures, each [adaptation]:**
+1. **`--seed 0` is explicit in both jobs.** The Phase 5 jobs pass no seed and get the script default, 0. Passing it explicitly keeps the pairing with the finished Phase 5 run even if a default changes later.
+2. **The training job has three guards that §17.4.6 does not list:**
+   - `NAME` must start with `fisher_`, so §18.4 is enforced, not only defaulted.
+   - A non-default `LR` needs an explicit `NAME`, because `LR` is not part of the derived name. This mirrors Phase 5's loss-weight guard.
+   - A recipe other than Phase 5's is allowed, but prints `WARNING: ... NOT paired with Phase 5`.
+3. **`fisher_eval.slurm` refuses Gumbel checkpoints**, naming `jobs/joint_eval.slurm`. It does not copy that job's Phase 4 / Phase 5 routing, so each path's reports are written by one job only.
+4. **The eval header records `--batch-size 500` as a pairing constant.** Chunk `k` is seeded with `seed + k`, so the chunk size fixes the atom counts and the coordinate prior noise as much as the seed does.
+
+**Checkpoint size, corrected.** A 9/256 four-field checkpoint is **105.8 MB (100.9 MiB)**, measured on the step 10 checkpoint. That is 12 bytes per parameter (weights and two Adam moments), not §21's 11, and it is above GitHub's 100 MiB file limit. Phase 5's checkpoint has the same parameter count, so the same holds for it.
+
+**Job verification on the laptop.** Each job was run under bash 3.2 with `module` and `nvidia-smi` stubbed. The substitutions were mechanical only:
+- `PROJECT_DIR` points to a scratch directory of symlinks to `scripts/`, `src/`, `data/` and `.venv`;
+- `cuda:0` becomes `cpu`;
+- the empty `RESUME` array uses the bash-3.2-safe spelling;
+- sizes are capped. Training uses `STEPS=2 --max-train-molecules 32 --max-validation-molecules 32`. Evaluation uses 24 samples, 10 steps, chunk 12, and 32 validation and 200 reference molecules.
+
+All ten cases behaved as intended:
+
+| Case | Result |
+| --- | --- |
+| defaults, argv echoed by a stub `python` | `NAME=fisher_full_L9H256_B32_S93750`, "Recipe equals Phase 5's", and the argv `--path fisher --fields all --device ... --batch-size 32 --learning-rate 1e-4 --max-optimizer-steps 93750 --num-layers 9 --hidden-dim 256 --seed 0 --num-workers 0 --log-interval 1 --hash-sources` |
+| `NAME=full_L9H256_B32_S93750` | refused, exit 1 |
+| `LR=3e-4` without `NAME` | refused, exit 1 |
+| `LR=3e-4 NAME=fisher_full_lr3e-4` | runs, with the not-paired warning |
+| `LR=0.0001` | accepted as the default spelling, paired |
+| `STEPS=2`, real script | trains and writes `best.pt` and `last.pt` |
+| the same, resubmitted | "Resuming from .../last.pt"; the trainer finds the budget reached and exits 0 |
+| eval on that checkpoint | routed to `outputs/fisher/`; writes the JSON and the samples |
+| eval on the Phase 4 `coord_atom_B32_3M/best.pt` | refused, naming `jobs/joint_eval.slurm` |
+| eval on the coordinate release checkpoint | refused |
+
+The harness lives in the session scratchpad and is not part of the repository. What it showed is recorded here.
+
+#### Step 10: the laptop smoke run
+
+CPU. The command is the training job's argv with only the device, the budget and the data caps changed, so the run uses run 1's capacity and recipe: 9/256 (8.79M parameters), batch 32, LR 1e-4, seed 0.
+
+```
+python scripts/train_joint_baseline.py --path fisher --fields all --device cpu \
+    --data-dir data/qm9/smol --checkpoint-dir outputs/fisher/smoke/checkpoint \
+    --batch-size 32 --learning-rate 1e-4 --max-optimizer-steps 2 \
+    --num-layers 9 --hidden-dim 256 --seed 0 --num-workers 0 --log-interval 1 --hash-sources \
+    --max-train-molecules 32 --max-validation-molecules 32
+```
+
+- **Why 32 molecules.** Validation, and therefore `best.pt`, runs only when an epoch completes. The bucket sampler splits 32 molecules into exactly two batches (14 + 18), so two steps complete one epoch. At 64 molecules the epoch has four batches: a first attempt there stopped mid-epoch and wrote only `last.pt`, which neither the evaluator nor the eval job reads. It was discarded.
+- **Fit.** 22 s. One epoch line, with validation `coord 1.1286 atom 1.5613 charge 1.1191 bond 1.2543`. The categorical terms are still at the uniform level (`ln 5 = 1.609`, `ln 3 = 1.099`), as two steps should leave them.
+- **Checkpoint contract (§17.4.6), checked on `best.pt`:**
+  - `objective = joint_coordinate_atom_charge_bond_fisher`, `loss_terms = [coord, atom, charge, bond]`, `format_version = 1`;
+  - `fisher_path_config` present, `gumbel_path_config` absent;
+  - `rng_state` carries `fisher_generator`, `charge_fisher_generator` and `bond_fisher_generator`, and no `gumbel_generator`;
+  - Fisher seeds: training `801 / 811 / 821`, validation `1,000,806 / 1,000,816 / 1,000,826`.
+- **Sample-and-decode.** `sample_molecules` was called directly on the checkpoint, with `FisherSamplerConfig.build(..., steps=20, categorical_fields=(atom, charge, bond))` and counts `[3, 9, 17, 29, 12, 5]` (29 is the maximum width), once per inference field. Asserted under both fields:
+  - every decoded class equals the argmax of the returned simplex state, on real atoms and on real pairs;
+  - bond classes and states are bitwise symmetric with a zero diagonal, and `max_bond_asymmetry = 0.0`;
+  - atom, charge and bond states, coordinates and classes are exactly zero on padding;
+  - every value is finite;
+  - `|sum p - 1| <= 2.4e-7` and `min p >= 0`;
+  - `max_norm_error <= 2.4e-7`, relative tangency `<= 1.0e-7`, and no orthant repairs.
+
+  Decode agreement is exactly `1.0` on all three fields under `eq28`, and `0.17 / 0.27 / 0.26` (atom / charge / bond) under `mixture_logs`. §28.8 item 4 expects the latter for a near-uniform posterior. The infeasible-state rate is about `0.5` under both fields: an untrained denoiser's states leave their caps. At two steps that is not a health reading.
+- **`evaluate_joint.py` pass.** `fisher_eval.slurm`'s flags with the sizes cut: 24 samples in two chunks of 12, 10 steps, 32 validation and 200 reference molecules. 37 s, exit 0. The report has:
+  - `generated` keyed by `eq28` and `mixture_logs`, `paired_inference_fields`, and `sampling_variants` naming `eq28` primary;
+  - the `fisher_diagnostics` rows, and `fisher_path_config` without `gumbel_path_config`;
+  - `own_state_posterior` only as the omission note;
+  - no NaN or infinite value;
+  - bond asymmetry `0.0` and, under `eq28`, decode agreement `1.0`.
+
+  The chemistry numbers are those of a two-step model and mean nothing.
+- **Determinism.** The job-harness run trained with the same arguments in a different directory. Its `best.pt` equals this one in every parameter tensor (`torch.equal`), in validation loss (`5.0633248`) and in `coordinate` generator state. The two eval reports are identical apart from paths and wall-clock seconds.
+- **Artifacts** (gitignored, laptop only), in `outputs/fisher/smoke/`: `train.log`, `checkpoint/{best,last}.pt`, `sample_decode.json`, `eval.log`, `fisher_smoke_eval.json` and `fisher_smoke_samples.pt`.
+
+Suite: **312 tests, OK**, unchanged. Steps 9-10 add no code under `src/`, `scripts/` or `tests/`.
+
+**Gate status for step 11, the cluster submission:**
+- **F2: met.** The suite passes, and this record is the smoke check.
+- **C-b:** §28.3-28.4.
+- **F4:** the draw-level equalities are tested in §28.7-28.8. On the run itself, the evaluator's paired per-`t` coordinate validation exercises them again.
+- **C-e: open.** No results document carries the §22.5.1 rule and the §22.6 limits yet. Step 11 waits on it.
 
 ## Guardrails
 
