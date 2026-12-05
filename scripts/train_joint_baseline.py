@@ -1,4 +1,5 @@
-"""Train the joint QM9 flow-matching model: Phase 4 (``--fields coord-atom``) or Phase 5 (``--fields all``).
+"""Train the joint QM9 flow-matching model: Phase 4 (``--fields coord-atom``), Phase 5 (``--fields all``)
+or Fisher-Flow run 1 (``--path fisher --fields all``).
 
 One EGNN predicts the coordinate velocity and clean categorical logits from
 the noisy joint state at a shared time.  Coordinates use the centered
@@ -32,6 +33,17 @@ Example (the coordinate release recipe, for a matched comparison)::
 With the same ``--seed`` and ``--batch-size`` as a coordinate-only run, the
 validation coordinate loss is computed on the identical validation times and
 coordinate noise, because the Gumbel noise uses its own RNG stream.
+
+``--path fisher`` (``md/FISHER_FLOW_IMPLEMENTATION.md`` §17.4.6) replaces the
+categorical path of all three fields with Fisher-Flow (``FisherPathConfig``
+defaults) and is accepted only with ``--fields all``.  It is Phase 5's run
+with one change, so it refuses everything that would make it a second change:
+the Gumbel-only flags (``--tau-max``, ``--lambda-decay``, ``--beta``,
+``--sampler-init``), any loss weight other than ``1.0`` and any
+``--time-weighting`` other than ``none``.  The model is built after
+``seed_everything(seed)`` and before anything path-specific, so its initial
+parameters equal the Gumbel run's at the same seed.  Use a fresh
+``--checkpoint-dir``: the trainer refuses to resume across the two paths.
 """
 
 from __future__ import annotations
@@ -61,16 +73,28 @@ from evaluation.categorical_metrics import (  # noqa: E402
     entropy,
     frequencies,
 )
+from flows.categorical.fisher_rao_flow import FisherPathConfig  # noqa: E402
 from flows.categorical.gumbel_flow import INITIALIZATIONS, GumbelPathConfig, target_win_probability  # noqa: E402
 from models.molecular_generator import EGNNConfig, MolecularGenerator  # noqa: E402
 from qm9_bucket_sampler import BucketBatchSampler  # noqa: E402
 from qm9_data_loader import DEFAULT_QM9_DATA_DIR, load_qm9_split  # noqa: E402
 from qm9_preprocessing import preprocess_molecule  # noqa: E402
 from training.losses import COORD_FRAMES, TIME_WEIGHTINGS, LossTimeWeighting, LossWeights  # noqa: E402
-from training.trainer import TrainingConfig, fit_joint_flow, fit_molecular_flow, seed_everything  # noqa: E402
+from training.trainer import (  # noqa: E402
+    TrainingConfig,
+    fit_joint_flow,
+    fit_molecular_fisher_flow,
+    fit_molecular_flow,
+    seed_everything,
+)
+
+# Gumbel path flags.  Their parser default is None so that ``--path fisher`` can
+# tell an explicit value from the default; ``gumbel_settings`` fills these in.
+GUMBEL_DEFAULTS = {"tau_max": 10.0, "lambda_decay": 3.0, "beta": 2.0, "sampler_init": "gumbel"}
+LOSS_WEIGHT_FLAGS = ("coord_weight", "atom_weight", "charge_weight", "bond_weight")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_QM9_DATA_DIR)
     parser.add_argument("--checkpoint-dir", type=Path, default=PROJECT_ROOT / "checkpoints" / "joint-coord-atom")
@@ -87,11 +111,19 @@ def parse_args() -> argparse.Namespace:
                         help=f"EGNN hidden width (default: {EGNNConfig.hidden_dim})")
     # paths and objective
     parser.add_argument("--sigma-coord", type=float, default=1.0)
-    parser.add_argument("--tau-max", type=float, default=10.0, help="Gumbel path tau_max (Appendix G.2)")
-    parser.add_argument("--lambda-decay", type=float, default=3.0, help="Gumbel path lambda (Appendix G.2)")
-    parser.add_argument("--beta", type=float, default=2.0, help="Gumbel noise scale beta (Appendix G.2)")
-    parser.add_argument("--sampler-init", choices=sorted(INITIALIZATIONS), default="gumbel",
-                        help="default categorical sampler start recorded in the checkpoint (inference only)")
+    parser.add_argument("--path", choices=("gumbel", "fisher"), default="gumbel",
+                        help="categorical path: gumbel (Phase 4/5, default) or fisher (Fisher-Flow run 1; "
+                             "needs --fields all)")
+    parser.add_argument("--tau-max", type=float,
+                        help=f"Gumbel path tau_max (Appendix G.2; default {GUMBEL_DEFAULTS['tau_max']}); gumbel only")
+    parser.add_argument("--lambda-decay", type=float,
+                        help=f"Gumbel path lambda (Appendix G.2; default {GUMBEL_DEFAULTS['lambda_decay']}); "
+                             "gumbel only")
+    parser.add_argument("--beta", type=float,
+                        help=f"Gumbel noise scale beta (Appendix G.2; default {GUMBEL_DEFAULTS['beta']}); gumbel only")
+    parser.add_argument("--sampler-init", choices=sorted(INITIALIZATIONS),
+                        help="default categorical sampler start recorded in the checkpoint (inference only; "
+                             f"default {GUMBEL_DEFAULTS['sampler_init']}); gumbel only")
     parser.add_argument("--fields", choices=("coord-atom", "all"), default="coord-atom",
                         help="coord-atom: Phase 4 objective (default); all: Phase 5, adding formal charges and bonds")
     parser.add_argument("--coord-weight", type=float, default=1.0)
@@ -117,7 +149,43 @@ def parse_args() -> argparse.Namespace:
     # Logging
     parser.add_argument("--log-interval", type=int, default=10,
                         help="print train and validation losses every N completed epochs (default: 10)")
-    return parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def gumbel_settings(args: argparse.Namespace) -> dict:
+    """The Gumbel path flags with their defaults filled in."""
+    return {name: default if getattr(args, name) is None else getattr(args, name)
+            for name, default in GUMBEL_DEFAULTS.items()}
+
+
+def check_fisher_arguments(args: argparse.Namespace) -> None:
+    """Refuse every ``--path fisher`` setting that would make run 1 differ from Phase 5 twice.
+
+    Enforces ``md/FISHER_FLOW_IMPLEMENTATION.md`` §26 item 15 (c) in code: the
+    Fisher run is paired with Phase 5 at all loss weights ``1.0`` and no time
+    weighting, and nothing Gumbel-specific is accepted silently.
+    """
+    if args.path != "fisher":
+        return
+    if args.fields != "all":
+        raise ValueError("--path fisher needs --fields all: run 1 is the four-field Phase 5 comparison "
+                         "(the coordinate + atom Fisher objective is not implemented)")
+    given = [f"--{name.replace('_', '-')}" for name in GUMBEL_DEFAULTS if getattr(args, name) is not None]
+    if given:
+        raise ValueError(f"Gumbel-path flag(s) {', '.join(given)} are refused under --path fisher")
+    weights = [f"--{name.replace('_', '-')}={getattr(args, name)}" for name in LOSS_WEIGHT_FLAGS
+               if getattr(args, name) != 1.0]
+    if weights:
+        raise ValueError(f"--path fisher keeps every loss weight at 1.0 (paired with Phase 5); got {', '.join(weights)}")
+    if args.time_weighting != "none" or args.time_weighting_coord_frame is not None:
+        raise ValueError("--path fisher keeps --time-weighting none (paired with Phase 5)")
+
+
+def build_model(args: argparse.Namespace, max_atoms: int) -> MolecularGenerator:
+    """The EGNN of every joint run; built right after ``seed_everything`` and data preparation."""
+    return MolecularGenerator(EGNNConfig(
+        max_atoms=max_atoms, num_layers=args.num_layers, hidden_dim=args.hidden_dim,
+    )).to(args.device)
 
 
 def _prepare_split(split: str, data_dir: Path, *, training: bool, seed: int, limit: int | None):
@@ -129,14 +197,16 @@ def _prepare_split(split: str, data_dir: Path, *, training: bool, seed: int, lim
     return raw, prepared
 
 
-def categorical_class_statistics(molecules, beta: float) -> dict:
+def categorical_class_statistics(molecules, beta: float | None) -> dict:
     """Training class frequencies of atoms, charges and bonds, with context-free references.
 
     ``pooled_marginal_ce`` is the entropy of the pooled class frequencies: the
     cross-entropy of a head that ignores its input.  A term sitting at that
     value has learned nothing; a context-using head beats it.  These are
     references, not floors (``md/PHASE5_PLAN.md`` §6).  Bonds are counted over
-    canonical pairs ``i < j``, the training denominator.
+    canonical pairs ``i < j``, the training denominator.  ``target_win_rate``
+    is a Gumbel-path quantity; with ``beta=None`` (the Fisher path) it is
+    omitted.
     """
     atoms = torch.cat([molecule.atom_types for molecule in molecules]).long()
     charges = torch.cat([molecule.charges for molecule in molecules]).long()
@@ -153,14 +223,15 @@ def categorical_class_statistics(molecules, beta: float) -> dict:
     bond_freq = frequencies(bond_counts)
     bonded = bonded_frequencies(bond_counts)
     nitrogen = atoms == ATOM_SYMBOLS.index("N")
-    return {
+    win = (lambda classes: target_win_probability(classes, beta)) if beta is not None else (lambda classes: None)
+    stats = {
         "molecules": len(molecules),
         "atom": {"frequencies": dict(zip(ATOM_SYMBOLS, atom_freq.tolist())),
                  "pooled_marginal_ce": entropy(atom_freq),
-                 "target_win_rate": target_win_probability(len(ATOM_SYMBOLS), beta)},
+                 "target_win_rate": win(len(ATOM_SYMBOLS))},
         "charge": {"frequencies": dict(zip(CHARGE_SYMBOLS, charge_freq.tolist())),
                    "pooled_marginal_ce": entropy(charge_freq),
-                   "target_win_rate": target_win_probability(len(CHARGE_SYMBOLS), beta),
+                   "target_win_rate": win(len(CHARGE_SYMBOLS)),
                    "charged_nitrogen_fraction": float((charges[nitrogen] != 1).double().mean())
                    if bool(nitrogen.any()) else None},
         "bond": {"pairs": int(bond_counts.sum()),
@@ -168,8 +239,12 @@ def categorical_class_statistics(molecules, beta: float) -> dict:
                  "frequencies_bonded_only": None if bonded is None else dict(zip(BOND_SYMBOLS[1:], bonded.tolist())),
                  "pooled_marginal_ce": entropy(bond_freq),
                  "bonded_only_marginal_ce": None if bonded is None else entropy(bonded),
-                 "target_win_rate": target_win_probability(len(BOND_SYMBOLS), beta)},
+                 "target_win_rate": win(len(BOND_SYMBOLS))},
     }
+    if beta is None:
+        for name in ("atom", "charge", "bond"):
+            del stats[name]["target_win_rate"]
+    return stats
 
 
 def _print_class_statistics(stats: dict) -> None:
@@ -180,7 +255,8 @@ def _print_class_statistics(stats: dict) -> None:
         freqs = field.get("frequencies") or field["frequencies_all_pairs"]
         print(f"  {name:6s} " + " ".join(f"{k}={v:.4f}" for k, v in freqs.items())
               + f" | marginal CE {field['pooled_marginal_ce']:.3f} nats"
-              + f" | target-win rate {field['target_win_rate']:.4f}", flush=True)
+              + (f" | target-win rate {field['target_win_rate']:.4f}" if "target_win_rate" in field else ""),
+              flush=True)
     print("  Do not read a low charge term as success: a constant-neutral head scores "
           f"{stats['charge']['frequencies']['0']:.3f} accuracy. Read +1/-1 recall instead.", flush=True)
 
@@ -193,8 +269,8 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
     if args.batch_size < 1 or args.epochs < 1 or args.num_workers < 0:
         raise ValueError("batch size and epochs must be positive; workers must be non-negative")
     if args.num_layers < 1 or args.hidden_dim < 1:
@@ -211,6 +287,8 @@ def main() -> None:
         value = getattr(args, name)
         if value is not None and value < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+    check_fisher_arguments(args)
+    fisher = args.path == "fisher"
 
     config = TrainingConfig(
         epochs=None if args.max_optimizer_steps is not None else args.epochs,
@@ -221,8 +299,11 @@ def main() -> None:
         seed=args.seed,
         learning_rate=args.learning_rate,
     )
-    gumbel_config = GumbelPathConfig(
-        tau_max=args.tau_max, lambda_decay=args.lambda_decay, beta=args.beta, init=args.sampler_init
+    gumbel = gumbel_settings(args)
+    path_kwargs: dict = (
+        {"fisher_config": FisherPathConfig()} if fisher else
+        {"gumbel_config": GumbelPathConfig(tau_max=gumbel["tau_max"], lambda_decay=gumbel["lambda_decay"],
+                                           beta=gumbel["beta"], init=gumbel["sampler_init"])}
     )
     full = args.fields == "all"
     if not full and (args.charge_weight != 1.0 or args.bond_weight != 1.0):
@@ -269,16 +350,16 @@ def main() -> None:
         generator=torch.Generator().manual_seed(config.resolved_validation_seed + 2),
     )
 
-    model = MolecularGenerator(EGNNConfig(
-        max_atoms=config.bucket_sizes[-1], num_layers=args.num_layers, hidden_dim=args.hidden_dim,
-    )).to(args.device)
+    model = build_model(args, config.bucket_sizes[-1])
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(f"EGNN: {args.num_layers} layers, hidden {args.hidden_dim}, "
           f"{parameter_count / 1e6:.2f}M parameters", flush=True)
 
     run_metadata = {
-        "phase": "5: joint coordinates + atom types + formal charges + bonds" if full
-                 else "4: joint coordinates + atom types",
+        "phase": ("Fisher-Flow run 1: joint coordinates + atom types + formal charges + bonds, "
+                  "Fisher-Rao categorical path" if fisher
+                  else "5: joint coordinates + atom types + formal charges + bonds" if full
+                  else "4: joint coordinates + atom types"),
         "dataset": "QM9",
         "train_source": str(train_raw.source_path),
         "validation_source": str(val_raw.source_path),
@@ -298,17 +379,17 @@ def main() -> None:
         run_metadata["train_sha256"] = _sha256(train_raw.source_path)
         run_metadata["validation_sha256"] = _sha256(val_raw.source_path)
     if full:
-        statistics = categorical_class_statistics(train_molecules, args.beta)
+        statistics = categorical_class_statistics(train_molecules, None if fisher else gumbel["beta"])
         _print_class_statistics(statistics)
         run_metadata["train_class_statistics"] = statistics
 
-    fit = fit_molecular_flow if full else fit_joint_flow
+    fit = fit_molecular_fisher_flow if fisher else fit_molecular_flow if full else fit_joint_flow
     fit(
         model,
         train_loader,
         validation_loader,
         config,
-        gumbel_config=gumbel_config,
+        **path_kwargs,
         loss_weights=loss_weights,
         time_weighting=time_weighting,
         device=args.device,

@@ -17,8 +17,14 @@ for, and it describes itself for the checkpoint manifest.
   Eq. 11 / MSE terms.  Charges and bonds draw from their own
   ``charge_gumbel`` and ``bond_gumbel`` streams, so the coordinate and atom
   draws are bitwise identical to Phase 4's at the same seeds.
+* :class:`JointMolecularFisherObjective` is the Fisher-Flow run 1 sibling of
+  :class:`JointMolecularObjective`: the same four fields, coordinate path,
+  cross-entropy terms and reduction, with the three categorical fields on the
+  Fisher-Rao sphere geodesic (endpoint parameterization).  Its categorical
+  draws come from ``fisher``, ``charge_fisher`` and ``bond_fisher``; the
+  coordinate stream is drawn exactly as in Phase 5.
 
-Both joint objectives accept an optional :class:`training.losses.LossTimeWeighting`.
+The joint objectives accept an optional :class:`training.losses.LossTimeWeighting`.
 It is off by default.  When it is on, it reweights ``total`` per molecule by
 its time and records ``loss_time_weighting`` in the checkpoint.  The reported
 per-term values stay unweighted.
@@ -33,9 +39,15 @@ import torch
 from torch import nn
 
 try:
+    from ..flows.categorical.fisher_rao_flow import FisherPathConfig
     from ..flows.categorical.gumbel_flow import GumbelPathConfig
     from ..flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig
-    from ..flows.joint_path import JointCoordinateAtomPath, JointMolecularPath, default_pair_mask
+    from ..flows.joint_path import (
+        JointCoordinateAtomPath,
+        JointMolecularFisherPath,
+        JointMolecularPath,
+        default_pair_mask,
+    )
     from ..models.molecular_generator import ModelState
     from .losses import (
         LossReport,
@@ -48,9 +60,15 @@ try:
         reduce_terms,
     )
 except ImportError:  # Support the project's historical top-level import layout.
+    from flows.categorical.fisher_rao_flow import FisherPathConfig
     from flows.categorical.gumbel_flow import GumbelPathConfig
     from flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig
-    from flows.joint_path import JointCoordinateAtomPath, JointMolecularPath, default_pair_mask
+    from flows.joint_path import (
+        JointCoordinateAtomPath,
+        JointMolecularFisherPath,
+        JointMolecularPath,
+        default_pair_mask,
+    )
     from models.molecular_generator import ModelState
     from training.losses import (
         LossReport,
@@ -140,6 +158,45 @@ def _attach_atom_types(prepared: PreparedBatch, batch: Mapping[str, Any], device
     if real.numel() and bool(((real < 0) | (real >= atom_classes)).any()):
         raise ValueError(f"atom_types on real atoms must be in [0, {atom_classes})")
     prepared.atom_types = atom_types
+
+
+def _prepare_molecular_batch(
+    batch: Mapping[str, Any], device: torch.device, path: JointMolecularPath | JointMolecularFisherPath
+) -> PreparedBatch:
+    """Four-field batch preparation, shared by the Gumbel and Fisher molecular objectives.
+
+    ``path`` supplies only the class counts.  The label-range and bond-symmetry
+    checks live here once, so the two objectives cannot disagree about what a
+    valid clean batch is.
+    """
+    prepared = _prepare_structure(batch, device)
+    _attach_atom_types(prepared, batch, device, path.atom_classes)
+    missing = [name for name in ("charges", "bonds") if name not in batch]
+    if missing:
+        raise ValueError(f"batch is missing required fields: {', '.join(missing)}")
+    mask = prepared.atom_mask
+    charges = batch["charges"].to(device=device, dtype=torch.long)
+    if charges.shape != mask.shape:
+        raise ValueError("batch charges must have shape [B,N]")
+    real = charges[mask]
+    if real.numel() and bool(((real < 0) | (real >= path.charge_classes)).any()):
+        raise ValueError(f"charges on real atoms must be in [0, {path.charge_classes})")
+    bonds = batch["bonds"].to(device=device, dtype=torch.long)
+    batch_size, nodes = mask.shape
+    if bonds.shape != (batch_size, nodes, nodes):
+        raise ValueError("batch bonds must have shape [B,N,N]")
+    pair_mask = prepared.pair_mask if prepared.pair_mask is not None else default_pair_mask(mask)
+    valid = bonds[pair_mask]
+    if valid.numel() and bool(((valid < 0) | (valid >= path.bond_classes)).any()):
+        raise ValueError(f"bonds on valid pairs must be in [0, {path.bond_classes})")
+    # The batcher densifies bonds symmetrically, so an asymmetric clean label
+    # matrix is a data-layer regression: catch it here, at the boundary.
+    on_pairs = torch.where(pair_mask, bonds, torch.zeros_like(bonds))
+    if not torch.equal(on_pairs, on_pairs.transpose(1, 2)):
+        raise ValueError("clean bond labels must be symmetric on valid pairs")
+    prepared.charges = charges
+    prepared.bonds = bonds
+    return prepared
 
 
 def coordinate_only_model_state(
@@ -383,34 +440,7 @@ class JointMolecularObjective:
         return self.path.gumbel_config
 
     def prepare_batch(self, batch: Mapping[str, Any], device: torch.device) -> PreparedBatch:
-        prepared = _prepare_structure(batch, device)
-        _attach_atom_types(prepared, batch, device, self.path.atom_classes)
-        missing = [name for name in ("charges", "bonds") if name not in batch]
-        if missing:
-            raise ValueError(f"batch is missing required fields: {', '.join(missing)}")
-        mask = prepared.atom_mask
-        charges = batch["charges"].to(device=device, dtype=torch.long)
-        if charges.shape != mask.shape:
-            raise ValueError("batch charges must have shape [B,N]")
-        real = charges[mask]
-        if real.numel() and bool(((real < 0) | (real >= self.path.charge_classes)).any()):
-            raise ValueError(f"charges on real atoms must be in [0, {self.path.charge_classes})")
-        bonds = batch["bonds"].to(device=device, dtype=torch.long)
-        batch_size, nodes = mask.shape
-        if bonds.shape != (batch_size, nodes, nodes):
-            raise ValueError("batch bonds must have shape [B,N,N]")
-        pair_mask = prepared.pair_mask if prepared.pair_mask is not None else default_pair_mask(mask)
-        valid = bonds[pair_mask]
-        if valid.numel() and bool(((valid < 0) | (valid >= self.path.bond_classes)).any()):
-            raise ValueError(f"bonds on valid pairs must be in [0, {self.path.bond_classes})")
-        # The batcher densifies bonds symmetrically, so an asymmetric clean label
-        # matrix is a data-layer regression: catch it here, at the boundary.
-        on_pairs = torch.where(pair_mask, bonds, torch.zeros_like(bonds))
-        if not torch.equal(on_pairs, on_pairs.transpose(1, 2)):
-            raise ValueError("clean bond labels must be symmetric on valid pairs")
-        prepared.charges = charges
-        prepared.bonds = bonds
-        return prepared
+        return _prepare_molecular_batch(batch, device, self.path)
 
     def loss(
         self, model: nn.Module, batch: PreparedBatch, generators: Mapping[str, torch.Generator]
@@ -489,10 +519,137 @@ class JointMolecularObjective:
         }
 
 
+class JointMolecularFisherObjective:
+    """Fisher-Flow run 1: Phase 5's four fields with the categorical path replaced.
+
+    Everything but the categorical path is :class:`JointMolecularObjective`'s:
+    the coordinate path and its stream, the batch preparation (shared helper),
+    the four ``per_molecule_*`` terms (bonds over the canonical upper
+    triangle), ``reduce_terms`` and ``combine_losses``.  Under the endpoint
+    parameterization (Fisher-Flow App. F.6) the categorical terms are the same
+    cross-entropy of the clean class against ``softmax(logits)``; only the
+    state the network reads differs (``p = x_t**2`` on the Fisher-Rao sphere
+    geodesic instead of the Eq. 9 Gumbel-Softmax state).  No logit clamp in the
+    loss: ``FisherPathConfig.logit_clamp`` is a sampling-time setting
+    (``md/FISHER_FLOW_IMPLEMENTATION.md`` §17.4.1 item 4).
+
+    ``metadata()`` publishes ``fisher_path_config`` and never
+    ``gumbel_path_config``, so a resume across the two paths is refused in
+    both directions (§18.2).
+    """
+
+    name = "joint_coordinate_atom_charge_bond_fisher"
+    streams = ("coordinate", "fisher", "charge_fisher", "bond_fisher")
+    terms = ("coord", "atom", "charge", "bond")
+
+    def __init__(
+        self,
+        coordinate_config: CoordinatePathConfig | None = None,
+        fisher_config: FisherPathConfig | None = None,
+        weights: LossWeights | None = None,
+        time_weighting: LossTimeWeighting | None = None,
+    ):
+        self.path = JointMolecularFisherPath(coordinate_config, fisher_config)
+        self.weights = weights or LossWeights()
+        self.time_weighting = time_weighting or LossTimeWeighting()
+
+    @property
+    def fisher_config(self) -> FisherPathConfig:
+        return self.path.fisher_config
+
+    def prepare_batch(self, batch: Mapping[str, Any], device: torch.device) -> PreparedBatch:
+        return _prepare_molecular_batch(batch, device, self.path)
+
+    def loss(
+        self, model: nn.Module, batch: PreparedBatch, generators: Mapping[str, torch.Generator]
+    ) -> LossReport:
+        if batch.atom_types is None or batch.charges is None or batch.bonds is None:
+            raise ValueError("joint molecular objective needs atom_types, charges and bonds; use prepare_batch")
+        noisy = self.path.sample(
+            batch.coords,
+            batch.atom_types,
+            batch.charges,
+            batch.bonds,
+            batch.atom_mask,
+            batch.atom_counts,
+            batch.pair_mask,
+            coordinate_generator=generators["coordinate"],
+            fisher_generator=generators["fisher"],
+            charge_fisher_generator=generators["charge_fisher"],
+            bond_fisher_generator=generators["bond_fisher"],
+        )
+        # From here on, verbatim JointMolecularObjective.loss.
+        assert noisy.upper_mask is not None and noisy.charge_labels is not None and noisy.bond_labels is not None
+        prediction = model(noisy.state, noisy.time)
+        mask = batch.atom_mask
+        batch_size, nodes = mask.shape
+        velocity = _prediction_field(prediction, "coord_velocity", tuple(batch.coords.shape))
+        atom_logits = _prediction_field(prediction, "atom_logits", (batch_size, nodes, self.path.atom_classes))
+        charge_logits = _prediction_field(prediction, "charge_logits",
+                                          (batch_size, nodes, self.path.charge_classes))
+        bond_logits = _prediction_field(prediction, "bond_logits",
+                                        (batch_size, nodes, nodes, self.path.bond_classes))
+        if not torch.allclose(bond_logits, bond_logits.transpose(1, 2)):
+            raise ValueError("bond logits must be symmetric across atom pairs")
+        upper = noisy.upper_mask
+        terms, objective_terms = reduce_terms(
+            {
+                "coord": per_molecule_coordinate_velocity_loss(velocity, noisy.coord_target, mask),
+                "atom": per_molecule_cross_entropy(atom_logits, noisy.atom_labels, mask=mask),
+                "charge": per_molecule_cross_entropy(charge_logits, noisy.charge_labels, mask=mask),
+                "bond": per_molecule_cross_entropy(bond_logits, noisy.bond_labels, mask=upper),
+            },
+            noisy.time,
+            self.time_weighting,
+        )
+        return combine_losses(
+            self.weights,
+            **terms,
+            objective_terms=objective_terms,
+            molecules=batch.size,
+            valid_atoms=int(mask.sum()),
+            valid_pairs=int(upper.sum()),
+        )
+
+    def metadata(self) -> dict[str, Any]:
+        network_input = (
+            "p = x_t**2, the simplex image of the sphere state"
+            if self.fisher_config.network_input == "simplex"
+            else "the sphere state x_t itself"
+        )
+        prior = self.fisher_config.prior
+        return {
+            "coordinate_path_config": asdict(self.path.coordinate_config),
+            "fisher_path_config": self.fisher_config.to_dict(),
+            "loss_weights": self.weights.to_dict(),
+            **_time_weighting_metadata(
+                self.time_weighting,
+                LOSS_REDUCTION + "; bonds: canonical upper-triangle pairs i < j, each counted once",
+            ),
+            "objective": self.name,
+            "loss_terms": list(self.terms),
+            "time_sampling": "t ~ Uniform[0,1] per molecule, shared by all four fields, "
+                             "drawn from the coordinate stream before the coordinate noise",
+            "rng_streams": {
+                "coordinate": "training time, then centered Gaussian coordinate noise (as in Phase 5)",
+                "fisher": f"Fisher prior x_0 ({prior}) for atom types, one K=5 draw per real atom",
+                "charge_fisher": f"Fisher prior x_0 ({prior}) for formal charges, one K=3 draw per real atom",
+                "bond_fisher": f"Fisher prior x_0 ({prior}) for bonds, one K=5 draw per canonical pair i < j, "
+                               "mirrored to (j, i)",
+            },
+            "model_inputs": ["coords_t", "atom_features_t", "charge_features_t", "bond_features_t", "time",
+                             "atom_mask", "pair_mask", "atom_counts"],
+            "categorical_inputs": "atom, charge and bond features are Fisher-Rao sphere geodesic states "
+                                  "from x_0 to the one-hot vertex, read as " + network_input
+                                  + " (no clean labels); bond states are bitwise symmetric with a zero diagonal",
+        }
+
+
 __all__ = [
     "LOSS_REDUCTION",
     "CoordinateObjective",
     "JointCoordinateAtomObjective",
+    "JointMolecularFisherObjective",
     "JointMolecularObjective",
     "PreparedBatch",
     "TrainingObjective",

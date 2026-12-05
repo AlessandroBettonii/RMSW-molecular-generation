@@ -11,6 +11,11 @@ streams, and returns a :class:`training.losses.LossReport`.
   existed (same RNG order, same checkpoint fields).
 * :func:`fit_joint_flow` trains Phase 4: coordinates and atom types from one
   EGNN at a shared time, with separate ``coordinate`` and ``gumbel`` streams.
+* :func:`fit_molecular_flow` trains Phase 5: Phase 4 plus formal charges and
+  bonds, with ``charge_gumbel`` and ``bond_gumbel`` streams.
+* :func:`fit_molecular_fisher_flow` trains Fisher-Flow run 1: Phase 5's four
+  fields with the categorical path on the Fisher-Rao sphere, drawing from
+  ``fisher``, ``charge_fisher`` and ``bond_fisher``.
 """
 
 from __future__ import annotations
@@ -29,23 +34,27 @@ from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR
 
 try:
+    from ..flows.categorical.fisher_rao_flow import FisherPathConfig
     from ..flows.categorical.gumbel_flow import GumbelPathConfig
     from ..flows.coordinate_flow import CoordinatePathConfig
     from .losses import LossTimeWeighting, LossWeights
     from .objectives import (
         CoordinateObjective,
         JointCoordinateAtomObjective,
+        JointMolecularFisherObjective,
         JointMolecularObjective,
         TrainingObjective,
         coordinate_only_model_state,
     )
 except ImportError:  # Support the project's historical top-level import layout.
+    from flows.categorical.fisher_rao_flow import FisherPathConfig
     from flows.categorical.gumbel_flow import GumbelPathConfig
     from flows.coordinate_flow import CoordinatePathConfig
     from training.losses import LossTimeWeighting, LossWeights
     from training.objectives import (
         CoordinateObjective,
         JointCoordinateAtomObjective,
+        JointMolecularFisherObjective,
         JointMolecularObjective,
         TrainingObjective,
         coordinate_only_model_state,
@@ -76,6 +85,14 @@ class TrainingConfig:
     Phase 5 adds ``charge_gumbel`` and ``bond_gumbel`` with their own
     training and validation seeds; ``gumbel`` keeps its name and offset, so
     atom draws stay bitwise identical to Phase 4 at the same root seed.
+    Fisher-Flow run 1 adds ``fisher``, ``charge_fisher`` and ``bond_fisher``
+    (training offsets ``+801/+811/+821``, validation ``+803/+813/+823``;
+    ``md/FISHER_FLOW_IMPLEMENTATION.md`` §17.4.4).
+
+    Every seed is resolved and recorded whichever objective runs, because the
+    fields belong to this config, not to the objective: a Fisher run records
+    the unused Gumbel seeds and a Gumbel run the unused Fisher seeds.  Only
+    the streams an objective names are ever instantiated.
     """
 
     epochs: int | None = 100
@@ -102,6 +119,12 @@ class TrainingConfig:
     bond_gumbel_seed: int | None = None
     validation_charge_gumbel_seed: int | None = None
     validation_bond_gumbel_seed: int | None = None
+    fisher_seed: int | None = None
+    charge_fisher_seed: int | None = None
+    bond_fisher_seed: int | None = None
+    validation_fisher_seed: int | None = None
+    validation_charge_fisher_seed: int | None = None
+    validation_bond_fisher_seed: int | None = None
 
     def __post_init__(self) -> None:
         if (self.epochs is None) == (self.max_optimizer_steps is None):
@@ -158,6 +181,12 @@ class TrainingConfig:
             self.bond_gumbel_seed,
             self.validation_charge_gumbel_seed,
             self.validation_bond_gumbel_seed,
+            self.fisher_seed,
+            self.charge_fisher_seed,
+            self.bond_fisher_seed,
+            self.validation_fisher_seed,
+            self.validation_charge_fisher_seed,
+            self.validation_bond_fisher_seed,
         )
         if any(seed is not None and (not isinstance(seed, int) or isinstance(seed, bool) or seed < 0) for seed in seeds):
             raise ValueError("seeds must be non-negative integers")
@@ -217,12 +246,48 @@ class TrainingConfig:
             return self.validation_bond_gumbel_seed
         return self.resolved_validation_seed + 709
 
+    @property
+    def resolved_fisher_seed(self) -> int:
+        """Training Fisher-prior stream of the atom-type path (Fisher-Flow run 1)."""
+        return self.fisher_seed if self.fisher_seed is not None else self.seed + 801
+
+    @property
+    def resolved_charge_fisher_seed(self) -> int:
+        """Training Fisher-prior stream of the formal-charge path."""
+        return self.charge_fisher_seed if self.charge_fisher_seed is not None else self.seed + 811
+
+    @property
+    def resolved_bond_fisher_seed(self) -> int:
+        """Training Fisher-prior stream of the bond path."""
+        return self.bond_fisher_seed if self.bond_fisher_seed is not None else self.seed + 821
+
+    @property
+    def resolved_validation_fisher_seed(self) -> int:
+        if self.validation_fisher_seed is not None:
+            return self.validation_fisher_seed
+        return self.resolved_validation_seed + 803
+
+    @property
+    def resolved_validation_charge_fisher_seed(self) -> int:
+        if self.validation_charge_fisher_seed is not None:
+            return self.validation_charge_fisher_seed
+        return self.resolved_validation_seed + 813
+
+    @property
+    def resolved_validation_bond_fisher_seed(self) -> int:
+        if self.validation_bond_fisher_seed is not None:
+            return self.validation_bond_fisher_seed
+        return self.resolved_validation_seed + 823
+
     def training_stream_seeds(self) -> dict[str, int]:
         return {
             "coordinate": self.resolved_coordinate_seed,
             "gumbel": self.resolved_gumbel_seed,
             "charge_gumbel": self.resolved_charge_gumbel_seed,
             "bond_gumbel": self.resolved_bond_gumbel_seed,
+            "fisher": self.resolved_fisher_seed,
+            "charge_fisher": self.resolved_charge_fisher_seed,
+            "bond_fisher": self.resolved_bond_fisher_seed,
         }
 
     def validation_stream_seeds(self) -> dict[str, int]:
@@ -231,6 +296,9 @@ class TrainingConfig:
             "gumbel": self.resolved_validation_gumbel_seed,
             "charge_gumbel": self.resolved_validation_charge_gumbel_seed,
             "bond_gumbel": self.resolved_validation_bond_gumbel_seed,
+            "fisher": self.resolved_validation_fisher_seed,
+            "charge_fisher": self.resolved_validation_charge_fisher_seed,
+            "bond_fisher": self.resolved_validation_bond_fisher_seed,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -246,6 +314,12 @@ class TrainingConfig:
         result["bond_gumbel_seed"] = self.resolved_bond_gumbel_seed
         result["validation_charge_gumbel_seed"] = self.resolved_validation_charge_gumbel_seed
         result["validation_bond_gumbel_seed"] = self.resolved_validation_bond_gumbel_seed
+        result["fisher_seed"] = self.resolved_fisher_seed
+        result["charge_fisher_seed"] = self.resolved_charge_fisher_seed
+        result["bond_fisher_seed"] = self.resolved_bond_fisher_seed
+        result["validation_fisher_seed"] = self.resolved_validation_fisher_seed
+        result["validation_charge_fisher_seed"] = self.resolved_validation_charge_fisher_seed
+        result["validation_bond_fisher_seed"] = self.resolved_validation_bond_fisher_seed
         return result
 
 
@@ -370,9 +444,15 @@ _OPTIONAL_OBJECTIVE_KEYS = ("loss_time_weighting",)
 
 
 def _check_resume_objective(checkpoint: Mapping[str, Any], objective: TrainingObjective) -> None:
-    """Refuse to resume a run under a different objective or path configuration."""
+    """Refuse to resume a run under a different objective or path configuration.
+
+    ``objective`` is compared first, so a resume across objectives (Gumbel
+    against Fisher, whose path-configuration keys differ too) is refused with
+    a message naming the objective rather than whichever key came first.
+    """
     metadata = objective.metadata()
-    for key, value in metadata.items():
+    ordered = sorted(metadata.items(), key=lambda item: item[0] != "objective")
+    for key, value in ordered:
         if key in ("loss_reduction", "time_sampling", "rng_streams", "model_inputs", "categorical_inputs"):
             continue  # descriptive text, not configuration
         if checkpoint.get(key) != value:
@@ -1020,12 +1100,40 @@ def fit_molecular_flow(
     return fit(model, train_loader, validation_loader, config, objective, **kwargs)
 
 
+def fit_molecular_fisher_flow(
+    model: nn.Module,
+    train_loader: Iterable[Mapping[str, Any]],
+    validation_loader: Iterable[Mapping[str, Any]] | None,
+    config: TrainingConfig,
+    *,
+    fisher_config: FisherPathConfig | None = None,
+    loss_weights: LossWeights | None = None,
+    time_weighting: LossTimeWeighting | None = None,
+    **kwargs: Any,
+) -> list[dict[str, Any]]:
+    """Fisher-Flow run 1: Phase 5's four fields on the Fisher-Rao categorical path (see :func:`fit`).
+
+    One ``fisher_config`` serves all three categorical fields.  Everything
+    else is :func:`fit_molecular_flow`'s: the same model, coordinate path and
+    stream, batches, loss terms and reduction, so at the same seed the
+    ``coordinate`` draws are bitwise Phase 5's.  The checkpoint carries
+    ``fisher_path_config`` and no ``gumbel_path_config``, so a resume across
+    the two four-field objectives is refused in both directions
+    (``md/FISHER_FLOW_IMPLEMENTATION.md`` §18.2); start a fresh directory.
+    """
+    objective = JointMolecularFisherObjective(
+        CoordinatePathConfig(sigma_coord=config.sigma_coord), fisher_config, loss_weights, time_weighting
+    )
+    return fit(model, train_loader, validation_loader, config, objective, **kwargs)
+
+
 __all__ = [
     "TrainingConfig",
     "coordinate_only_model_state",
     "fit",
     "fit_coordinate_flow",
     "fit_joint_flow",
+    "fit_molecular_fisher_flow",
     "fit_molecular_flow",
     "load_checkpoint",
     "read_checkpoint",

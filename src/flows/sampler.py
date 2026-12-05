@@ -21,6 +21,18 @@ Bonds are one variable per unordered pair.  The start is drawn on the upper
 triangle only, the velocity is computed there, and after every step the
 upper triangle is copied to the lower one, so the two directed slots are
 bitwise equal at all times and the reverse slot is never updated on its own.
+
+**Fisher-Flow** (``md/FISHER_FLOW_IMPLEMENTATION.md`` §17.4.5): passing a
+:class:`FisherSamplerConfig` instead of a :class:`JointSamplerConfig` keeps
+the coordinate update, the grid, the one model call per step, the generator
+arguments and the bond mirroring, and replaces each categorical field's
+start and update.  The start is a draw from ``U(S^{K-1}_+)``; each step is
+``x <- renormalize(exp_x(c_n log_x(sqrt(softmax(clamp(logits))))))`` with
+``c_n = min(1, 1/(N-n))`` (``inference_field="eq28"``, the default) or the
+map-then-mix field (``"mixture_logs"``).  The model reads ``p = x**2``;
+``GeneratedBatch`` holds the simplex ``p``, so downstream consumers read
+probabilities as they do for the Gumbel path.  :class:`JointSamplerConfig`
+and the Gumbel branch are unchanged.
 """
 
 from __future__ import annotations
@@ -40,6 +52,7 @@ try:
         simplex_violation,
         upper_pair_mask,
     )
+    from .categorical.fisher_rao_flow import FisherPathConfig, FisherRaoPath, to_simplex
     from .categorical.gumbel_flow import GumbelPathConfig, GumbelSoftmaxPath
     from .coordinate_flow import CoordinateFlow, CoordinatePathConfig, center_coordinates
     from .joint_path import joint_model_state
@@ -52,6 +65,7 @@ except ImportError:  # Support the project's historical top-level import layout.
         simplex_violation,
         upper_pair_mask,
     )
+    from flows.categorical.fisher_rao_flow import FisherPathConfig, FisherRaoPath, to_simplex
     from flows.categorical.gumbel_flow import GumbelPathConfig, GumbelSoftmaxPath
     from flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig, center_coordinates
     from flows.joint_path import joint_model_state
@@ -325,6 +339,93 @@ class JointSamplerConfig:
         }
 
 
+# The Fisher start label, as the evaluator names it (FISHER_INITIALIZATIONS):
+# there is no Fisher ``init`` knob, the start is a draw from the configured prior.
+FISHER_INIT = "uniform_sphere"
+
+
+@dataclass(frozen=True)
+class FisherSamplerConfig:
+    """One grid ``t_n = n / steps`` for coordinates and Fisher-Flow categorical fields.
+
+    The Fisher counterpart of :class:`JointSamplerConfig`; ``sample_molecules``
+    dispatches on the config type.  ``fisher`` is the checkpoint's
+    :class:`FisherPathConfig`, whose ``steps`` must equal ``steps``.  Build
+    with :meth:`build` to override the step count or the inference field of
+    a checkpoint's configuration: ``inference_field`` is an inference-time
+    choice on the same checkpoint (``md/FISHER_FLOW_IMPLEMENTATION.md``
+    §12.2, §28.6).
+    """
+
+    steps: int = 100
+    sigma_coord: float = 1.0
+    max_atoms: int = 29
+    fisher: FisherPathConfig = field(default_factory=FisherPathConfig)
+    categorical_fields: tuple[str, ...] = ("atom",)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.steps, int) or isinstance(self.steps, bool) or self.steps < 1:
+            raise ValueError("steps must be a positive integer")
+        if not math.isfinite(self.sigma_coord) or self.sigma_coord <= 0:
+            raise ValueError("sigma_coord must be finite and positive")
+        if not isinstance(self.max_atoms, int) or isinstance(self.max_atoms, bool) or self.max_atoms < 1:
+            raise ValueError("max_atoms must be a positive integer")
+        if not isinstance(self.fisher, FisherPathConfig):
+            raise ValueError("fisher must be a FisherPathConfig")
+        fields = tuple(self.categorical_fields)
+        unknown = sorted(set(fields) - set(CATEGORICAL_FIELDS))
+        if unknown or len(set(fields)) != len(fields) or "atom" not in fields:
+            raise ValueError(f"categorical_fields must be distinct names from {CATEGORICAL_FIELDS} "
+                             f"and include 'atom', got {fields}")
+        object.__setattr__(self, "categorical_fields",
+                           tuple(name for name in CATEGORICAL_FIELDS if name in fields))
+        if self.fisher.steps != self.steps:
+            raise ValueError(
+                f"fisher.steps={self.fisher.steps} must equal steps={self.steps}: coordinates and "
+                "categorical variables share one grid (use FisherSamplerConfig.build)"
+            )
+
+    @classmethod
+    def build(
+        cls,
+        fisher: FisherPathConfig | None = None,
+        *,
+        steps: int | None = None,
+        inference_field: str | None = None,
+        sigma_coord: float = 1.0,
+        max_atoms: int = 29,
+        categorical_fields: Sequence[str] = ("atom",),
+    ) -> "FisherSamplerConfig":
+        """Config from a (checkpoint) path config with optional step / inference-field overrides."""
+        fisher = fisher or FisherPathConfig()
+        steps = fisher.steps if steps is None else steps
+        fisher = replace(fisher, steps=steps,
+                         inference_field=fisher.inference_field if inference_field is None else inference_field)
+        return cls(steps=steps, sigma_coord=sigma_coord, max_atoms=max_atoms, fisher=fisher,
+                   categorical_fields=tuple(categorical_fields))
+
+    @property
+    def init(self) -> str:
+        return FISHER_INIT
+
+    @property
+    def inference_field(self) -> str:
+        return self.fisher.inference_field
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": "fisher",
+            "steps": self.steps,
+            "sigma_coord": self.sigma_coord,
+            "max_atoms": self.max_atoms,
+            "fisher": self.fisher.to_dict(),
+            "categorical_fields": list(self.categorical_fields),
+            "init": self.init,
+            "grid": "t_n = n / steps, n = 0..steps-1; coordinates explicit Euler, categorical fields the "
+                    "Fisher-Flow step with c_n = min(coefficient_clamp, 1/(steps-n)) from the integer grid",
+        }
+
+
 @dataclass(frozen=True)
 class GeneratedBatch:
     """Sampler output: centered normalized coordinates and decoded categorical fields.
@@ -334,6 +435,15 @@ class GeneratedBatch:
     ``max_sum_error`` scalars are the *atom* field's, as in Phase 4;
     ``per_field`` holds the same diagnostics for every enabled field.
     Diagnostics cover every Euler step and every variable of the field.
+
+    Under the Fisher path (``path == "fisher"``) the ``*_state`` tensors are
+    the simplex ``p = x**2`` of the sphere state, and the flat scalars are
+    the sphere analogues: ``projection_activations`` / ``max_projection_shift``
+    count the orthant repair (§12.4), ``max_tangency_error`` is *relative*
+    (``|<x,u>| / ||u||``, §12.5), ``min_entry`` is the most negative sphere
+    entry before the repair, and ``max_sum_error`` is ``|sum p - 1|``.
+    ``per_field`` entries carry the Fisher diagnostics of
+    :func:`merge_fisher_field_diagnostics`.
     """
 
     coords: torch.Tensor           # [B,N,3] centered, normalized units, zero padding
@@ -357,9 +467,11 @@ class GeneratedBatch:
     bond_margin: torch.Tensor | None = None      # [B,N,N], meaningful on the upper triangle
     per_field: dict[str, dict[str, Any]] = field(default_factory=dict)
     max_bond_asymmetry: float | None = None      # max |x - x^T| of the bond state over steps; must be 0.0
+    path: str = "gumbel"                         # "gumbel" or "fisher"
 
     def diagnostics(self) -> dict[str, Any]:
         return {
+            "path": self.path,
             "init": self.init,
             "steps": self.steps,
             "projection_activations": self.projection_activations,
@@ -372,12 +484,32 @@ class GeneratedBatch:
         }
 
 
+def _field_classes(model: nn.Module, fields: Sequence[str]) -> tuple[dict[str, int], int]:
+    """Class count per enabled field and the bond feature width; the inputs must be the states."""
+    model_config = getattr(model, "config", None)
+    num_classes = int(getattr(model_config, "atom_classes", 5))
+    feature_dim = int(getattr(model_config, "atom_feature_dim", num_classes))
+    if feature_dim != num_classes:
+        raise ValueError("atom_feature_dim must equal atom_classes: the model input is the atom simplex state")
+    bond_dim = int(getattr(model_config, "bond_feature_dim", 5))
+    classes = {"atom": num_classes}
+    if "charge" in fields:
+        classes["charge"] = int(getattr(model_config, "charge_classes", 3))
+        if int(getattr(model_config, "charge_feature_dim", classes["charge"])) != classes["charge"]:
+            raise ValueError("charge_feature_dim must equal charge_classes: the model input is the charge state")
+    if "bond" in fields:
+        classes["bond"] = int(getattr(model_config, "bond_classes", 5))
+        if bond_dim != classes["bond"]:
+            raise ValueError("bond_feature_dim must equal bond_classes: the model input is the bond state")
+    return classes, bond_dim
+
+
 @torch.inference_mode()
 def sample_molecules(
     model: nn.Module,
     atom_counts: torch.Tensor,
     *,
-    config: JointSamplerConfig | None = None,
+    config: JointSamplerConfig | FisherSamplerConfig | None = None,
     device: torch.device | str | None = None,
     coordinate_generator: torch.Generator | None = None,
     categorical_generator: torch.Generator | None = None,
@@ -405,7 +537,16 @@ def sample_molecules(
 
     ``trained_terms`` is the checkpoint's ``loss_terms``; when given, the
     sampler refuses a field set that differs from the trained one.
+
+    A :class:`FisherSamplerConfig` dispatches to the Fisher-Flow branch with
+    the same arguments; see :func:`_sample_molecules_fisher`.
     """
+    if isinstance(config, FisherSamplerConfig):
+        return _sample_molecules_fisher(
+            model, atom_counts, config=config, device=device, coordinate_generator=coordinate_generator,
+            categorical_generator=categorical_generator, charge_generator=charge_generator,
+            bond_generator=bond_generator, trained_terms=trained_terms,
+        )
     if config is None:
         model_config = getattr(model, "config", None)
         config = JointSamplerConfig(max_atoms=int(getattr(model_config, "max_atoms", 29)))
@@ -414,21 +555,7 @@ def sample_molecules(
         check_trained_fields(fields, trained_terms)
     device = torch.device(device) if device is not None else next(model.parameters()).device
     counts, atom_mask, pair_mask = _masks_from_counts(model, atom_counts, config.max_atoms, device)
-    model_config = getattr(model, "config", None)
-    num_classes = int(getattr(model_config, "atom_classes", 5))
-    feature_dim = int(getattr(model_config, "atom_feature_dim", num_classes))
-    if feature_dim != num_classes:
-        raise ValueError("atom_feature_dim must equal atom_classes: the model input is the atom simplex state")
-    bond_dim = int(getattr(model_config, "bond_feature_dim", 5))
-    classes = {"atom": num_classes}
-    if "charge" in fields:
-        classes["charge"] = int(getattr(model_config, "charge_classes", 3))
-        if int(getattr(model_config, "charge_feature_dim", classes["charge"])) != classes["charge"]:
-            raise ValueError("charge_feature_dim must equal charge_classes: the model input is the charge state")
-    if "bond" in fields:
-        classes["bond"] = int(getattr(model_config, "bond_classes", 5))
-        if bond_dim != classes["bond"]:
-            raise ValueError("bond_feature_dim must equal bond_classes: the model input is the bond state")
+    classes, bond_dim = _field_classes(model, fields)
 
     upper = upper_pair_mask(pair_mask)
     masks = {"atom": atom_mask, "charge": atom_mask, "bond": upper}
@@ -555,13 +682,279 @@ def sample_molecules(
     )
 
 
+# --------------------------------------------
+# Fisher-Flow branch (md/FISHER_FLOW_IMPLEMENTATION.md §17.4.5)
+# --------------------------------------------
+
+# Counters summed across chunks; rates are recomputed from them.
+_FISHER_SUMS = ("orthant_activations", "evaluations", "infeasible_states", "off_support_projections",
+                "feasibility_violations", "variables", "decode_agreements")
+_FISHER_MAXES = ("max_orthant_shift", "max_tangency_error", "max_norm_error", "max_sum_error",
+                 "max_step_coefficient", "max_abs_logit")
+
+
+def _empty_fisher_record() -> dict[str, Any]:
+    record: dict[str, Any] = {name: 0 for name in _FISHER_SUMS}
+    record.update({name: 0.0 for name in _FISHER_MAXES})
+    record.update(min_entry=0.0, infeasible_by_decile_counts=[0] * 10, decile_evaluations=[0] * 10)
+    return _finalize_fisher_record(record)
+
+
+def _finalize_fisher_record(record: dict[str, Any]) -> dict[str, Any]:
+    evaluations = max(1, int(record["evaluations"]))
+    record["infeasible_state_rate"] = record["infeasible_states"] / evaluations
+    record["feasibility_violation_rate"] = record["feasibility_violations"] / evaluations
+    record["decode_agreement"] = (record["decode_agreements"] / record["variables"]) if record["variables"] else 1.0
+    record["infeasible_by_decile"] = [hits / count if count else 0.0 for hits, count in
+                                      zip(record["infeasible_by_decile_counts"], record["decile_evaluations"])]
+    return record
+
+
+def merge_fisher_field_diagnostics(total: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
+    """Merge one chunk's Fisher ``per_field`` entry into ``total`` (in place; also returned).
+
+    Counts add, maxima take the max, ``min_entry`` the min, and the rates
+    (``infeasible_state_rate``, ``feasibility_violation_rate``,
+    ``decode_agreement``, ``infeasible_by_decile``) are recomputed from the
+    merged counts rather than averaged.
+    """
+    for name in _FISHER_SUMS:
+        total[name] += part[name]
+    for name in _FISHER_MAXES:
+        total[name] = max(total[name], part[name])
+    total["min_entry"] = min(total["min_entry"], part["min_entry"])
+    for name in ("infeasible_by_decile_counts", "decile_evaluations"):
+        total[name] = [a + b for a, b in zip(total[name], part[name])]
+    return _finalize_fisher_record(total)
+
+
+def empty_fisher_field_diagnostics() -> dict[str, Any]:
+    """A zero Fisher ``per_field`` entry to merge chunks into."""
+    return _empty_fisher_record()
+
+
+def _fisher_network_state(path: FisherRaoPath, x: torch.Tensor, mask: torch.Tensor, name: str,
+                          upper: torch.Tensor) -> torch.Tensor:
+    """What the model reads for one field; bonds are computed on ``upper`` and mirrored, as in training."""
+    if name == "bond":
+        return mirror_upper_triangle(path.network_state(x, upper), upper)
+    return path.network_state(x, mask)
+
+
+def _sample_molecules_fisher(
+    model: nn.Module,
+    atom_counts: torch.Tensor,
+    *,
+    config: FisherSamplerConfig,
+    device: torch.device | str | None,
+    coordinate_generator: torch.Generator | None,
+    categorical_generator: torch.Generator | None,
+    charge_generator: torch.Generator | None,
+    bond_generator: torch.Generator | None,
+    trained_terms: Sequence[str] | None,
+) -> GeneratedBatch:
+    """Fisher-Flow branch of :func:`sample_molecules` (§17.4.5).
+
+    The coordinate prior, masks, grid, model call and coordinate update are
+    the Gumbel branch's, and the generator arguments keep their roles
+    (``categorical_generator`` for atoms), so with the same seeds both paths
+    integrate from identical coordinate prior noise and atom counts.  Per
+    field and step, on the mask only:
+
+    1. states with no feasible class are moved onto their nearest cap when
+       ``off_support_policy == "project"`` (counted either way, §14.2);
+    2. the model reads ``p = x**2`` of every field from one joint state;
+    3. ``x <- renormalize(step(x, softmax(gap-capped logits)))`` with the
+       integer-grid coefficient, under ``config.fisher.inference_field``.
+
+    Bonds run on the canonical upper triangle and are mirrored after every
+    step; states *and* velocities are asserted exactly zero on padding, the
+    diagonal and the lower triangle (C3).  Decoding is ``argmax`` of ``p``,
+    bonds once per pair with the integer class mirrored.
+    """
+    fields = config.categorical_fields
+    if trained_terms is not None:
+        check_trained_fields(fields, trained_terms)
+    device = torch.device(device) if device is not None else next(model.parameters()).device
+    counts, atom_mask, pair_mask = _masks_from_counts(model, atom_counts, config.max_atoms, device)
+    classes, bond_dim = _field_classes(model, fields)
+
+    upper = upper_pair_mask(pair_mask)
+    masks = {"atom": atom_mask, "charge": atom_mask, "bond": upper}
+    generators = {"atom": categorical_generator, "charge": charge_generator, "bond": bond_generator}
+    if coordinate_generator is None:
+        coordinate_generator = _fresh_generator(device)
+    for name in fields:  # the Fisher start always draws
+        if generators[name] is None:
+            generators[name] = _fresh_generator(device)
+
+    flow = CoordinateFlow(CoordinatePathConfig(sigma_coord=config.sigma_coord))
+    path = FisherRaoPath(config.fisher)
+    project_off_support = config.fisher.off_support_policy == "project"
+    coords = flow.sample_noise(atom_mask, dtype=torch.float32, generator=coordinate_generator)
+    states: dict[str, torch.Tensor] = {}
+    for name in fields:
+        start = path.initial_state(masks[name], classes[name], torch.float32, generator=generators[name],
+                                   init=config.init)
+        states[name] = mirror_upper_triangle(start, upper) if name == "bond" else start
+
+    stats = {name: _empty_fisher_record() for name in fields}
+    masked = {name: int(masks[name].sum()) for name in fields}
+    last_probabilities: dict[str, torch.Tensor] = {}
+    max_bond_asymmetry = 0.0 if "bond" in fields else None
+    padding = ~atom_mask
+    invalid_pairs = ~pair_mask
+    was_training = model.training
+    model.eval()
+    steps = config.steps
+    dt = 1.0 / steps
+    try:
+        for index in range(steps):
+            time = torch.full((counts.shape[0],), index * dt, device=device, dtype=coords.dtype)
+            decile = min(9, (10 * index) // steps)
+            # 1. support of the path, before the model reads the state (as the standalone sampler).
+            for name in fields:
+                record, mask = stats[name], masks[name]
+                record["evaluations"] += masked[name]
+                record["decile_evaluations"][decile] += masked[name]
+                if not masked[name]:
+                    continue
+                projected, infeasible = path.project_to_support(states[name], time, mask)
+                hits = int(infeasible.sum())
+                record["infeasible_states"] += hits
+                record["infeasible_by_decile_counts"][decile] += hits
+                if project_off_support and hits:
+                    states[name] = mirror_upper_triangle(projected, upper) if name == "bond" else projected
+                    record["off_support_projections"] += hits
+
+            # 2. one model call on the joint state at t_n.
+            features = {name: _fisher_network_state(path, states[name], masks[name], name, upper) for name in fields}
+            state = joint_model_state(
+                coords, features["atom"], atom_mask, counts, pair_mask, bond_feature_dim=bond_dim,
+                charge_features_t=features.get("charge"), bond_features_t=features.get("bond"),
+            )
+            prediction = model(state, time)
+
+            velocity = getattr(prediction, "coord_velocity", None)
+            if velocity is None or velocity.shape != coords.shape:
+                raise TypeError("model output must expose coord_velocity with shape [B,N,3]")
+            if not bool(torch.isfinite(velocity[atom_mask]).all()):
+                raise FloatingPointError(f"non-finite coordinate velocity at Euler step {index}")
+
+            # 3. every field advances from the same state at t_n (simultaneous update).
+            coefficient = path.step_coefficient(index, steps)
+            updated: dict[str, torch.Tensor] = {}
+            for name in fields:
+                current, mask, record = states[name], masks[name], stats[name]
+                logits = getattr(prediction, _LOGIT_NAMES[name], None)
+                if logits is None or logits.shape != current.shape:
+                    raise TypeError(f"model output must expose {_LOGIT_NAMES[name]} with shape {tuple(current.shape)}")
+                if not bool(torch.isfinite(logits[mask]).all()):
+                    raise FloatingPointError(f"non-finite {name} logits at Euler step {index}")
+                logits = logits.to(current.dtype)
+                probabilities = path.sampling_probabilities(logits)
+                if masked[name]:
+                    record["max_abs_logit"] = max(record["max_abs_logit"], float(logits[mask].abs().max()))
+                    feasible = path.feasible_classes(current, time, mask)
+                    predicted = probabilities.argmax(dim=-1, keepdim=True)
+                    record["feasibility_violations"] += int((~feasible.gather(-1, predicted).squeeze(-1) & mask).sum())
+                step = path.euler_step(current, probabilities, time, dt, mask, coefficient=coefficient)
+                if bool(step.velocity[~mask].any()) or bool(step.state[~mask].any()):
+                    raise AssertionError(f"{name} state or field became non-zero outside its mask at step {index}")
+                new_state = step.state
+                if name == "bond":
+                    # The step only touched the upper triangle; copy it, never update (j,i) on its own.
+                    new_state = mirror_upper_triangle(new_state, upper)
+                    asymmetry = float((new_state - new_state.transpose(1, 2)).abs().max()) if new_state.numel() else 0.0
+                    if asymmetry != 0.0:
+                        raise AssertionError(f"bond state lost bitwise symmetry at Euler step {index}")
+                    if bool(new_state[invalid_pairs].any()):
+                        raise AssertionError(f"bond diagonal or invalid pairs became non-zero at Euler step {index}")
+                    max_bond_asymmetry = max(max_bond_asymmetry or 0.0, asymmetry)
+                elif bool(new_state[padding].any()):
+                    raise AssertionError(f"padding of the {name} field became non-zero at Euler step {index}")
+                record["orthant_activations"] += step.orthant_activations
+                record["max_orthant_shift"] = max(record["max_orthant_shift"], step.max_orthant_shift)
+                record["max_tangency_error"] = max(record["max_tangency_error"], step.max_tangency_error)
+                record["min_entry"] = min(record["min_entry"], step.min_entry)
+                record["max_norm_error"] = max(record["max_norm_error"], step.max_norm_error)
+                record["max_step_coefficient"] = max(record["max_step_coefficient"], step.coefficient)
+                _, sum_error = simplex_violation(to_simplex(new_state, mask), mask)
+                record["max_sum_error"] = max(record["max_sum_error"], sum_error)
+                last_probabilities[name] = probabilities
+                updated[name] = new_state
+
+            coords = center_coordinates(coords + dt * velocity, atom_mask)
+            states = updated
+            if not bool(torch.isfinite(coords).all()):
+                raise FloatingPointError(f"non-finite coordinates at Euler step {index}")
+            if bool(coords[padding].any()):
+                raise AssertionError(f"padding became non-zero at Euler step {index}")
+    finally:
+        model.train(was_training)
+
+    simplex: dict[str, torch.Tensor] = {}
+    decoded: dict[str, torch.Tensor] = {}
+    margins: dict[str, torch.Tensor] = {}
+    for name in fields:
+        mask = masks[name]
+        # The bond sphere state is bitwise symmetric, so its square on every valid pair is too.
+        simplex[name] = to_simplex(states[name], pair_mask if name == "bond" else mask)
+        decoded[name] = argmax_decode(simplex[name], mask)
+        margins[name] = endpoint_margin(simplex[name], mask)
+        record = stats[name]
+        record["variables"] = masked[name]
+        if masked[name] and name in last_probabilities:
+            agree = decoded[name][mask] == last_probabilities[name].argmax(dim=-1)[mask]
+            record["decode_agreements"] = int(agree.sum())
+        _finalize_fisher_record(record)
+
+    charges = charge_state = charge_margin = None
+    if "charge" in fields:
+        charges, charge_state, charge_margin = decoded["charge"], simplex["charge"], margins["charge"]
+    bonds = bond_state = bond_margin = None
+    if "bond" in fields:
+        # Decoded once per canonical pair, then the integer class is mirrored; 0 = NO_BOND elsewhere.
+        bonds = decoded["bond"] + decoded["bond"].transpose(1, 2)
+        bond_state, bond_margin = simplex["bond"], margins["bond"]
+    atom_stats = stats["atom"]
+    return GeneratedBatch(
+        coords=coords,
+        atom_types=decoded["atom"],
+        atom_mask=atom_mask,
+        atom_counts=counts,
+        atom_state=simplex["atom"],
+        atom_margin=margins["atom"],
+        init=config.init,
+        steps=steps,
+        projection_activations=atom_stats["orthant_activations"],
+        max_projection_shift=atom_stats["max_orthant_shift"],
+        max_tangency_error=atom_stats["max_tangency_error"],
+        min_entry=atom_stats["min_entry"],
+        max_sum_error=atom_stats["max_sum_error"],
+        charges=charges,
+        bonds=bonds,
+        charge_state=charge_state,
+        bond_state=bond_state,
+        charge_margin=charge_margin,
+        bond_margin=bond_margin,
+        per_field=stats,
+        max_bond_asymmetry=max_bond_asymmetry,
+        path="fisher",
+    )
+
+
 __all__ = [
     "CATEGORICAL_FIELDS",
     "CoordinateSamples",
     "EulerSamplerConfig",
+    "FISHER_INIT",
+    "FisherSamplerConfig",
     "GeneratedBatch",
     "JointSamplerConfig",
     "check_trained_fields",
+    "empty_fisher_field_diagnostics",
+    "merge_fisher_field_diagnostics",
     "sample_coordinates",
     "sample_molecules",
 ]

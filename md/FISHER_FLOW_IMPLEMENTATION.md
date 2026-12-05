@@ -1584,7 +1584,7 @@ Implementation order, each step independently testable: the path module (§17.1)
 | `tests/test_fisher_flow.py` | 57 tests, the §20.1 classes plus the bond-shaped test of §17.4.7 item 3 |
 | `scripts/verify_fisher_flow.py` | Gate C-b: numerical records, T1/T2, and the rare-class laws on both paths. `--cases` selects a subset. Output `outputs/fisher/fisher_synthetic_verification.json` (gitignored, R27) |
 
-Suite: **267 tests, OK**: the 210 existing tests unchanged, plus 57 new. `gumbel_flow.py`, `GumbelPathConfig`, `JointSamplerConfig`, the joint path, the objectives, the trainer and the sampler are untouched. Steps 4-11 are not started.
+Suite: **267 tests, OK**: the 210 existing tests unchanged, plus 57 new. `gumbel_flow.py`, `GumbelPathConfig`, `JointSamplerConfig`, the joint path, the objectives, the trainer and the sampler are untouched. Steps 4-11 are not started. *Steps 4-5 landed 2026-12-04 (§28.7); steps 6-8 landed 2026-12-04 (§28.8).*
 
 ### 28.2 Departures from this specification, each **[adaptation]**
 
@@ -1719,6 +1719,69 @@ Reading:
 - A `mixture_logs` result does not change the §22.5.1 outcome row. Report both samplers whichever scores better.
 
 **Needed to report both.** The Fisher sampler branch (§17.4.9 step 7) must honour `inference_field`; the per-step formula of §17.4.5 describes `eq28` only. The evaluator (step 8) must be able to sample one checkpoint under each value.
+
+### 28.7 Implementation record (2026-12-04): §17.4.9 steps 4-5
+
+| File | Content |
+| --- | --- |
+| `src/flows/joint_path.py` | `JointMolecularFisherPath` (§17.4.2), a sibling of `JointMolecularPath`, which is not touched. Draw order: time, then coordinate noise (the same two calls as Phase 5), then the atom, charge and bond priors from `fisher_generator`, `charge_fisher_generator` and `bond_fisher_generator`. Each field is `FisherRaoPath.sample_path` and then `network_state`. Bonds run on `upper`; the network state and `bond_source` are then mirrored. `NoisyMolecularBatch` gains `atom_source`, `charge_source` and `bond_source`, all defaulting to `None` |
+| `src/training/objectives.py` | `_prepare_molecular_batch(batch, device, path)`, extracted from `JointMolecularObjective.prepare_batch`, which now calls it. Its behaviour is unchanged. `JointMolecularFisherObjective` (§17.4.3): `loss` is the Phase 5 body with only the `path.sample` call changed. `metadata()` has the same key set as Phase 5's, except that `fisher_path_config` replaces `gumbel_path_config` |
+| `tests/test_joint_path.py` | 21 new tests in `JointMolecularFisherPathTests` and `JointMolecularFisherObjectiveTests` |
+
+Verified by the tests:
+- `time`, `coords_t`, `coord_target` and the `coordinate` generator state are bitwise Phase 5's at the same seed (§17.4.8, first bullet).
+- Each Fisher stream moves only its own field and consumes exactly `mask.sum() * K` uniforms (`upper.sum() * 5` for bonds). Padded width shifts none of them.
+- The features equal `x_t**2` of the geodesic from the recorded source, bitwise.
+- The bond state and source are bitwise symmetric, with a zero diagonal.
+- The categorical terms are bitwise `categorical_cross_entropy` computed by hand.
+- With the same seeds, the coordinate term equals the Phase 5 objective's bitwise.
+- `network_input="sphere"` changes only the categorical features.
+
+Suite: **288 tests, OK**. The 267 existing tests are unchanged.
+
+Not yet wired: the trainer has no `fisher` / `charge_fisher` / `bond_fisher` seeds (step 6). Until then, `fit_*` cannot build this objective's generators. The §17.4.8 trainer-level tests (two-step fit, resume refusal, Phase 5 resume) belong to step 6. *Wired by step 6 (§28.8).*
+
+### 28.8 Implementation record (2026-12-04): §17.4.9 steps 6-8
+
+| File | Content |
+| --- | --- |
+| `src/training/trainer.py` | `TrainingConfig` gains the six Fisher seeds (training `+801/+811/+821`, validation `+803/+813/+823`, §17.4.4); `training_stream_seeds()` / `validation_stream_seeds()` have seven keys; `to_dict()` records the resolved values. `fit_molecular_fisher_flow` builds `JointMolecularFisherObjective`. `_check_resume_objective` compares `objective` first (departure 2) |
+| `src/flows/sampler.py` | `FisherSamplerConfig` (frozen; `build(fisher, steps=, inference_field=, ...)`; `to_dict()` has `"fisher"`, never `"gumbel"`). `sample_molecules` dispatches on the config type to `_sample_molecules_fisher`; the Gumbel branch is unchanged except that its class-count prelude moved verbatim into `_field_classes`. `GeneratedBatch.path` (default `"gumbel"`). `merge_fisher_field_diagnostics` / `empty_fisher_field_diagnostics` for chunked runs |
+| `scripts/train_joint_baseline.py` | `--path {gumbel,fisher}`; `check_fisher_arguments` enforces §26 item 15 (c); `build_model`; `main(argv)` |
+| `scripts/evaluate_joint.py` | The Fisher objective is in `JOINT_OBJECTIVES`; Fisher validation, sampling per inference field, report keys (departure 6). Gumbel output unchanged |
+| `tests/test_joint_trainer.py` | `FisherSeedTests` (2), `FisherFitTests` (7), `TrainingScriptPathTests` (4); two existing tests amended (departure 1) |
+| `tests/test_joint_sampler.py` | `FisherSamplerConfigTests` (2), `FisherSamplerTests` (9) |
+
+**Departures, each [adaptation]:**
+1. **Two tests are amended, not one.** Besides `test_stream_seeds_are_distinct` (dicts grow to seven keys), `Phase5SeedTests.test_new_seeds_resolve_distinctly_and_are_recorded` asserts the number of distinct stream seeds and goes from 4 to 7. This corrects §17.4.4 and §20.3: the honest claim is **286 of 288 unchanged, 2 amended**.
+2. **`_check_resume_objective` compares `objective` first.** Without it, a resume across the two four-field objectives is still refused in both directions, but the message names `fisher_path_config` / `gumbel_path_config`, the first differing key in metadata order. The set of refused resumes is unchanged; only the message moved.
+3. **The sampler projects off-support states before each model call**, per field, when `off_support_policy == "project"` (the default), exactly as the standalone `FisherRaoPath.sample` does. §17.4.5's per-step formula leaves it out. Hits are counted either way. The logits use the gap cap of §28.2 item 2, not the elementwise clamp of §17.4.5's formula.
+4. **The sampler honours `inference_field`** (§28.6): `eq28` evaluates `slerp(x, x_hat_1, c)` and `mixture_logs` the map-then-mix field. Decode agreement is exactly 1 under `eq28` (the last coefficient is exactly 1) and is not expected to be 1 under `mixture_logs`.
+5. **Diagnostics.** Under Fisher, `GeneratedBatch`'s flat atom scalars are the sphere analogues (orthant repairs, *relative* tangency, the most negative sphere entry before the repair, `|sum p - 1|`). The `per_field` entries carry the §17.4.5 keys (`orthant_activations`, `max_norm_error`, `feasibility_violation_rate`, `infeasible_state_rate`, `decode_agreement`, `max_abs_logit`), plus `infeasible_by_decile`, `off_support_projections`, `max_step_coefficient`, and the raw counts. The evaluator merges chunks by summing the counts and recomputing the rates, not by averaging them. Every step asserts that states and velocities are exactly zero off the mask (C3).
+6. **Evaluator.**
+   - `--inits` is resolved per checkpoint: `gumbel uniform` for Gumbel (unchanged) and `uniform_sphere` only for Fisher. Any other value is refused.
+   - A Fisher checkpoint is sampled once per `--inference-fields` value (default `eq28 mixture_logs`) from identical counts, coordinate noise and categorical priors. `generated` is keyed by inference field. `paired_inference_fields` replaces `paired_inits` and adds charge and bond agreement. `sampling_variants` names `eq28` as primary.
+   - Validation uses the three validation Fisher seeds and the unchanged coordinate validation seed. `own_state_posterior` is omitted for all three fields (§26 item 10).
+   - `fisher_diagnostics` adds two §23.1 rows on the fixed draws: each term's share from `t < 1/2`, and per-field `max |logit|` overall and by time bin.
+   - `class_resolved` carries the §14.1 note, and the console prints the `t < 0.5` group for Fisher instead of the last one.
+7. **Training script.**
+   - The Gumbel flags default to `None` so that an explicit value can be refused under `--path fisher`, including the default value. Their effective defaults are unchanged (`10 / 3 / 2 / gumbel`, equal to `GumbelPathConfig()`; tested).
+   - `--path fisher` also refuses `--fields coord-atom`, because the coordinate + atom Fisher objective does not exist.
+   - Fisher class statistics omit `target_win_rate`, which is a Gumbel quantity.
+   - No `categorical_path` key is added to `run_metadata`, per the §18.2 reader rule.
+
+**Verified:**
+- Suite: **312 tests, OK** (286 unchanged, 2 amended, 24 new).
+- The §17.4.8 claims tested here:
+  - after a two-step fit the `coordinate` generator state is `torch.equal` between the Fisher and Gumbel four-field objectives, and so are `training_config` and `model_config`;
+  - the training script builds bitwise-equal initial parameters for `--path fisher` and `--path gumbel` at seed 0;
+  - a resume across the two objectives is refused in both directions, naming `objective`;
+  - a Phase 5 checkpoint without the six Fisher seed keys still resumes under `JointMolecularObjective` (simulated: no Phase 5 checkpoint is on this machine).
+- `sample_molecules` with `JointSamplerConfig` is bitwise identical to the committed sampler, for Phase 4 and Phase 5 field sets under both inits. `scripts/evaluate_joint.py` on `checkpoints/joint/coord_atom_B32_3M/best.pt` writes JSON identical to the committed evaluator's, with the same key order, apart from wall-clock seconds.
+- The Phase 4 `last.pt` passes `_check_resume_objective`, `_check_resume_model` and the weight load under the changed trainer. Its RNG restore fails on CPU because the generator states were written on CUDA. That predates this change and is not a regression.
+- Script smoke check, CPU, seconds: a two-step `--path fisher --fields all` fit on 32 molecules, then one `evaluate_joint.py` pass on it with both inference fields. Both ran end to end, with bond asymmetry 0.0 and decode agreement 1.0 under `eq28`. Outputs were not kept. This is not the step 10 record, which should be run and recorded as such.
+
+Not started: steps 9 (jobs), 10 and 11.
 
 ## Guardrails
 

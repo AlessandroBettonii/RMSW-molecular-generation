@@ -28,6 +28,15 @@ Phase 4), ``charge_gumbel`` and ``bond_gumbel`` -- so the atom draws at a
 given seed are bitwise identical to Phase 4's.  Bond noise is drawn on the
 canonical upper triangle only and copied to the lower triangle, so the two
 directed slots of a pair are the same variable, never two draws.
+
+The Fisher-Flow sibling (:class:`JointMolecularFisherPath`) keeps the
+coordinate path and the shared time draw for draw, and replaces the Gumbel
+path of all three categorical fields by the Fisher-Rao sphere geodesic of
+:mod:`flows.categorical.fisher_rao_flow`: a prior draw ``x_0 ~ U(S^{K-1}_+)``
+per variable, ``x_t`` on the great circle to the one-hot vertex, and the
+network reading ``p = x_t**2``.  Its streams are ``fisher``,
+``charge_fisher`` and ``bond_fisher`` (``md/FISHER_FLOW_IMPLEMENTATION.md``
+§17.4.2).
 """
 
 from __future__ import annotations
@@ -38,11 +47,13 @@ import torch
 
 try:
     from .categorical.base import mirror_upper_triangle, upper_pair_mask
+    from .categorical.fisher_rao_flow import FisherPathConfig, FisherRaoPath
     from .categorical.gumbel_flow import GumbelPathConfig, GumbelSoftmaxPath
     from .coordinate_flow import CoordinateFlow, CoordinatePathConfig
     from ..models.molecular_generator import ModelState
 except ImportError:  # Support the project's historical top-level import layout.
     from flows.categorical.base import mirror_upper_triangle, upper_pair_mask
+    from flows.categorical.fisher_rao_flow import FisherPathConfig, FisherRaoPath
     from flows.categorical.gumbel_flow import GumbelPathConfig, GumbelSoftmaxPath
     from flows.coordinate_flow import CoordinateFlow, CoordinatePathConfig
     from models.molecular_generator import ModelState
@@ -130,6 +141,11 @@ class NoisyMolecularBatch:
     and bond fields are ``None`` for the Phase 4 path.  ``upper_mask`` is the
     canonical ``i < j`` pair mask the bond term must be reduced over, built
     once here so that the objective cannot disagree with the path about it.
+
+    The ``*_source`` fields are the Fisher path's sphere-side prior draws
+    ``x_0`` (``[B,N,3|5]`` / ``[B,N,N,5]``, zero outside their masks, bonds
+    mirrored bitwise).  The Gumbel paths leave them ``None``; the endpoint
+    loss never reads them.
     """
 
     state: ModelState
@@ -139,6 +155,9 @@ class NoisyMolecularBatch:
     charge_labels: torch.Tensor | None = None  # [B,N] clean charge classes
     bond_labels: torch.Tensor | None = None    # [B,N,N] clean bond classes (symmetric)
     upper_mask: torch.Tensor | None = None     # [B,N,N] canonical valid pairs i < j
+    atom_source: torch.Tensor | None = None    # [B,N,K] Fisher sphere-side x_0
+    charge_source: torch.Tensor | None = None  # [B,N,3] Fisher sphere-side x_0
+    bond_source: torch.Tensor | None = None    # [B,N,N,5] Fisher sphere-side x_0, mirrored
 
 
 class JointCoordinateAtomPath:
@@ -318,12 +337,143 @@ class JointMolecularPath:
         )
 
 
+class JointMolecularFisherPath:
+    """Fisher-Flow sibling of :class:`JointMolecularPath`: four fields at one shared time.
+
+    One :class:`CoordinateFlow` (identical to Phase 5's) and one
+    :class:`FisherRaoPath`; a single :class:`FisherPathConfig` serves atoms,
+    charges and bonds, as one :class:`GumbelPathConfig` does in Phase 5.
+    :class:`JointMolecularPath` is not touched.
+
+    Draw order, fixed and mirroring :class:`JointMolecularPath` step for step
+    (``md/FISHER_FLOW_IMPLEMENTATION.md`` §17.4.2):
+
+    1. time, then coordinate noise, from ``coordinate_generator`` -- the same
+       two calls with the same arguments as :meth:`JointMolecularPath.sample`,
+       so for the same batch and seed ``time``, ``coords_t`` and
+       ``coord_target`` are bitwise Phase 5's;
+    2. the atom prior from ``fisher_generator``: exactly
+       ``atom_mask.sum() * K_atom`` uniforms;
+    3. the charge prior from ``charge_fisher_generator``: one ``K=3`` draw
+       per real atom;
+    4. the bond prior from ``bond_fisher_generator``: one ``K=5`` draw per
+       canonical pair ``i < j`` -- the diagonal, the lower triangle and
+       padding draw nothing.
+
+    Per field the sphere state ``x_t`` is the geodesic from ``x_0`` to the
+    one-hot vertex ``e_k`` (no smoothing), computed on mask-selected flat
+    tensors, and the model reads :meth:`FisherRaoPath.network_state`
+    (``p = x_t**2`` by default).  Bonds are computed on the upper triangle,
+    then the sphere source and the network state are both copied to
+    ``(j, i)`` with :func:`mirror_upper_triangle`; squaring is elementwise,
+    so mirroring before or after it is bitwise the same.
+    """
+
+    def __init__(
+        self,
+        coordinate_config: CoordinatePathConfig | None = None,
+        fisher_config: FisherPathConfig | None = None,
+        *,
+        atom_classes: int = ATOM_CLASSES,
+        charge_classes: int = CHARGE_CLASSES,
+        bond_classes: int = BOND_CLASSES,
+    ):
+        for name, value in (("atom_classes", atom_classes), ("charge_classes", charge_classes),
+                            ("bond_classes", bond_classes)):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 2:
+                raise ValueError(f"{name} must be an integer of at least 2")
+        self.coordinate = CoordinateFlow(coordinate_config)
+        self.categorical = FisherRaoPath(fisher_config)
+        self.atom_classes = atom_classes
+        self.charge_classes = charge_classes
+        self.bond_classes = bond_classes
+
+    @property
+    def coordinate_config(self) -> CoordinatePathConfig:
+        return self.coordinate.config
+
+    @property
+    def fisher_config(self) -> FisherPathConfig:
+        return self.categorical.config
+
+    def sample(
+        self,
+        coords: torch.Tensor,
+        atom_types: torch.Tensor,
+        charges: torch.Tensor,
+        bonds: torch.Tensor,
+        atom_mask: torch.Tensor,
+        atom_counts: torch.Tensor,
+        pair_mask: torch.Tensor | None = None,
+        *,
+        coordinate_generator: torch.Generator | None = None,
+        fisher_generator: torch.Generator | None = None,
+        charge_fisher_generator: torch.Generator | None = None,
+        bond_fisher_generator: torch.Generator | None = None,
+        time: torch.Tensor | None = None,
+    ) -> NoisyMolecularBatch:
+        """Draw ``t ~ U[0,1]`` per molecule and build all four noisy fields at it.
+
+        ``bonds`` is the dense symmetric clean class matrix; its diagonal and
+        padded entries are schema placeholders and never enter the path.
+        ``time`` may be passed to evaluate the path at fixed times; the
+        coordinate stream then draws only the coordinate noise.
+        """
+        if coords.ndim != 3 or coords.shape[-1] != 3:
+            raise ValueError("coords must have shape [B,N,3]")
+        batch, nodes, _ = coords.shape
+        if atom_types.shape != atom_mask.shape or charges.shape != atom_mask.shape:
+            raise ValueError("atom_types and charges must have shape [B,N]")
+        if bonds.shape != (batch, nodes, nodes):
+            raise ValueError("bonds must have shape [B,N,N]")
+        if pair_mask is None:
+            pair_mask = default_pair_mask(atom_mask)
+        upper = upper_pair_mask(pair_mask)
+        if time is None:
+            time = torch.rand((batch,), device=coords.device, dtype=coords.dtype, generator=coordinate_generator)
+        elif time.shape != (batch,):
+            raise ValueError("time must have shape [B]")
+
+        # 1. coordinates (time was drawn first from the same stream)
+        noise = self.coordinate.sample_noise(atom_mask, dtype=coords.dtype, generator=coordinate_generator)
+        coords_t = self.coordinate.interpolate(noise, coords, time, atom_mask)
+        coord_target = self.coordinate.target_velocity(noise, coords, atom_mask)
+
+        path = self.categorical
+        # 2. atom types: prior draw, then the sphere geodesic to e_k
+        atom_t, atom_source = path.sample_path(atom_types, time, atom_mask, self.atom_classes,
+                                               dtype=coords.dtype, generator=fisher_generator)
+        atom_features_t = path.network_state(atom_t, atom_mask)
+        # 3. formal charges, one variable per real atom
+        charge_t, charge_source = path.sample_path(charges, time, atom_mask, self.charge_classes,
+                                                   dtype=coords.dtype, generator=charge_fisher_generator)
+        charge_features_t = path.network_state(charge_t, atom_mask)
+        # 4. bonds, one variable per unordered pair, drawn on the upper triangle and copied
+        bond_t, bond_source = path.sample_path(bonds, time, upper, self.bond_classes,
+                                               dtype=coords.dtype, generator=bond_fisher_generator)
+        bond_features_t = mirror_upper_triangle(path.network_state(bond_t, upper), upper)
+        bond_source = mirror_upper_triangle(bond_source, upper)
+
+        state = joint_model_state(
+            coords_t, atom_features_t, atom_mask, atom_counts, pair_mask,
+            bond_feature_dim=self.bond_classes,
+            charge_features_t=charge_features_t,
+            bond_features_t=bond_features_t,
+        )
+        return NoisyMolecularBatch(
+            state=state, time=time, coord_target=coord_target, atom_labels=atom_types,
+            charge_labels=charges, bond_labels=bonds, upper_mask=upper,
+            atom_source=atom_source, charge_source=charge_source, bond_source=bond_source,
+        )
+
+
 __all__ = [
     "ATOM_CLASSES",
     "BOND_CLASSES",
     "BOND_FEATURE_DIM",
     "CHARGE_CLASSES",
     "JointCoordinateAtomPath",
+    "JointMolecularFisherPath",
     "JointMolecularPath",
     "NoisyMolecularBatch",
     "default_pair_mask",

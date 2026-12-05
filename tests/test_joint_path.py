@@ -15,10 +15,17 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from flows.categorical.fisher_rao_flow import FisherPathConfig, FisherRaoPath
 from flows.categorical.gumbel_flow import GumbelPathConfig
 from flows.coordinate_flow import center_coordinates, interpolate_coordinates, sample_gaussian_noise
 from flows.categorical.base import upper_pair_mask
-from flows.joint_path import JointCoordinateAtomPath, JointMolecularPath, default_pair_mask, joint_model_state
+from flows.joint_path import (
+    JointCoordinateAtomPath,
+    JointMolecularFisherPath,
+    JointMolecularPath,
+    default_pair_mask,
+    joint_model_state,
+)
 from models.molecular_generator import EGNNConfig, MolecularGenerator
 from training.losses import (
     LossWeights,
@@ -28,7 +35,12 @@ from training.losses import (
     per_molecule_cross_entropy,
     per_molecule_mse,
 )
-from training.objectives import CoordinateObjective, JointCoordinateAtomObjective, JointMolecularObjective
+from training.objectives import (
+    CoordinateObjective,
+    JointCoordinateAtomObjective,
+    JointMolecularFisherObjective,
+    JointMolecularObjective,
+)
 
 
 def make_batch(counts: list[int], width: int | None = None, seed: int = 0) -> dict[str, torch.Tensor]:
@@ -67,6 +79,11 @@ def make_full_batch(counts: list[int], width: int | None = None, seed: int = 0) 
 def full_generators(coordinate: int = 0, gumbel: int = 1, charge: int = 2, bond: int = 3) -> dict:
     return {"coordinate": _gen(coordinate), "gumbel": _gen(gumbel),
             "charge_gumbel": _gen(charge), "bond_gumbel": _gen(bond)}
+
+
+def fisher_generators(coordinate: int = 0, atom: int = 1, charge: int = 2, bond: int = 3) -> dict:
+    return {"coordinate": _gen(coordinate), "fisher": _gen(atom),
+            "charge_fisher": _gen(charge), "bond_fisher": _gen(bond)}
 
 
 def small_model(**overrides) -> MolecularGenerator:
@@ -415,6 +432,308 @@ class JointMolecularObjectiveTests(unittest.TestCase):
         self.assertEqual(meta["loss_weights"], {"coord": 1.0, "atom": 0.2, "charge": 1.0, "bond": 1.0})
         self.assertEqual(meta["gumbel_path_config"]["init"], "uniform")
         self.assertEqual(set(meta["rng_streams"]), {"coordinate", "gumbel", "charge_gumbel", "bond_gumbel"})
+
+
+class JointMolecularFisherPathTests(unittest.TestCase):
+    """The four-field Fisher path (md/FISHER_FLOW_IMPLEMENTATION.md §17.4.2, §17.4.8)."""
+
+    FIELDS = ("atom_features", "charge_features", "bond_features")
+
+    def setUp(self) -> None:
+        self.batch = make_full_batch([3, 6, 4], width=7)
+        self.path = JointMolecularFisherPath()
+
+    def _sample(self, batch=None, seeds=(1, 2, 3, 4), path=None, generators=None, **kwargs):
+        b = self.batch if batch is None else batch
+        gens = generators or [_gen(seed) for seed in seeds]
+        return (path or self.path).sample(
+            b["coords"], b["atom_types"], b["charges"], b["bonds"], b["atom_mask"], b["atom_counts"],
+            b["pair_mask"], coordinate_generator=gens[0], fisher_generator=gens[1],
+            charge_fisher_generator=gens[2], bond_fisher_generator=gens[3], **kwargs,
+        )
+
+    def test_fields_shapes_dtypes_and_labels(self) -> None:
+        noisy = self._sample()
+        state, (b, n) = noisy.state, self.batch["atom_mask"].shape
+        self.assertEqual(state.atom_features.shape, (b, n, 5))
+        self.assertEqual(state.charge_features.shape, (b, n, 3))
+        self.assertEqual(state.bond_features.shape, (b, n, n, 5))
+        self.assertEqual(noisy.atom_source.shape, (b, n, 5))
+        self.assertEqual(noisy.charge_source.shape, (b, n, 3))
+        self.assertEqual(noisy.bond_source.shape, (b, n, n, 5))
+        for tensor in (*(getattr(state, f) for f in self.FIELDS), noisy.atom_source, noisy.charge_source,
+                       noisy.bond_source):
+            self.assertEqual(tensor.dtype, torch.float32)
+        self.assertTrue(torch.equal(noisy.atom_labels, self.batch["atom_types"]))
+        self.assertTrue(torch.equal(noisy.charge_labels, self.batch["charges"]))
+        self.assertTrue(torch.equal(noisy.bond_labels, self.batch["bonds"]))
+        self.assertTrue(torch.equal(noisy.upper_mask, upper_pair_mask(self.batch["pair_mask"])))
+
+    def test_gumbel_paths_leave_the_sources_unset(self) -> None:
+        b = self.batch
+        phase5 = JointMolecularPath().sample(
+            b["coords"], b["atom_types"], b["charges"], b["bonds"], b["atom_mask"], b["atom_counts"],
+            b["pair_mask"], coordinate_generator=_gen(1), gumbel_generator=_gen(2),
+            charge_generator=_gen(3), bond_generator=_gen(4))
+        self.assertIsNone(phase5.atom_source)
+        self.assertIsNone(phase5.charge_source)
+        self.assertIsNone(phase5.bond_source)
+
+    def test_features_lie_on_the_simplex_sources_on_the_sphere_and_padding_is_exactly_zero(self) -> None:
+        noisy = self._sample()
+        mask, pairs = self.batch["atom_mask"], self.batch["pair_mask"]
+        for features, source, valid in (
+            (noisy.state.atom_features, noisy.atom_source, mask),
+            (noisy.state.charge_features, noisy.charge_source, mask),
+            (noisy.state.bond_features, noisy.bond_source, pairs),
+        ):
+            self.assertFalse(bool(features[~valid].any()))
+            self.assertFalse(bool(source[~valid].any()))
+            real = features[valid]
+            self.assertTrue(bool((real >= 0).all()))
+            self.assertTrue(torch.allclose(real.sum(-1), torch.ones(real.shape[0]), atol=1e-6))
+            sphere = source[valid]
+            self.assertTrue(bool((sphere >= 0).all()))
+            self.assertTrue(torch.allclose(sphere.norm(dim=-1), torch.ones(sphere.shape[0]), atol=1e-6))
+
+    def test_bond_state_and_source_are_bitwise_symmetric_with_a_zero_diagonal(self) -> None:
+        noisy = self._sample()
+        for tensor in (noisy.state.bond_features, noisy.bond_source):
+            self.assertTrue(torch.equal(tensor, tensor.transpose(1, 2)))
+            self.assertFalse(bool(tensor.diagonal(dim1=1, dim2=2).any()))
+
+    def test_features_are_the_squared_geodesic_state_from_the_recorded_source(self) -> None:
+        time = torch.tensor([0.0, 0.4, 0.8])
+        noisy = self._sample(time=time)
+        b, fisher = self.batch, FisherRaoPath()
+        upper = noisy.upper_mask
+        cases = (
+            (noisy.state.atom_features, noisy.atom_source, b["atom_types"], b["atom_mask"]),
+            (noisy.state.charge_features, noisy.charge_source, b["charges"], b["atom_mask"]),
+            (noisy.state.bond_features, noisy.bond_source, b["bonds"], upper),
+        )
+        for features, source, labels, mask in cases:
+            x_t = fisher.interpolate(torch.where(mask[..., None], source, torch.zeros_like(source)),
+                                     labels, time, mask)
+            expected = x_t * x_t
+            self.assertTrue(torch.equal(features[mask], expected[mask]))
+        # t = 0 is the prior itself; the clean label is not readable from it.
+        self.assertTrue(torch.allclose(noisy.state.atom_features[0], noisy.atom_source[0] ** 2))
+
+    def test_time_and_coordinate_draws_are_bitwise_phase5(self) -> None:
+        # §17.4.8: the pairing claim.  Same coordinate seed, same time, coords_t,
+        # coord_target and coordinate generator state as the Gumbel four-field path.
+        b = self.batch
+        fisher_gens = [_gen(s) for s in (1, 2, 3, 4)]
+        gumbel_coordinate = _gen(1)
+        fisher = self._sample(generators=fisher_gens)
+        gumbel = JointMolecularPath().sample(
+            b["coords"], b["atom_types"], b["charges"], b["bonds"], b["atom_mask"], b["atom_counts"],
+            b["pair_mask"], coordinate_generator=gumbel_coordinate, gumbel_generator=_gen(2),
+            charge_generator=_gen(3), bond_generator=_gen(4))
+        self.assertTrue(torch.equal(fisher.time, gumbel.time))
+        self.assertTrue(torch.equal(fisher.state.coords, gumbel.state.coords))
+        self.assertTrue(torch.equal(fisher.coord_target, gumbel.coord_target))
+        self.assertTrue(torch.equal(fisher_gens[0].get_state(), gumbel_coordinate.get_state()))
+        self.assertTrue(torch.equal(fisher.upper_mask, gumbel.upper_mask))
+        for name in ("atom_mask", "atom_counts", "pair_mask"):
+            self.assertTrue(torch.equal(getattr(fisher.state, name), getattr(gumbel.state, name)))
+
+    def test_each_stream_moves_only_its_own_field(self) -> None:
+        time = torch.tensor([0.3, 0.6, 0.9])
+        base = self._sample(time=time)
+        names = ("coords", *self.FIELDS)
+        for index, field in enumerate(names):
+            seeds = [1, 2, 3, 4]
+            seeds[index] = 99
+            other = self._sample(seeds=tuple(seeds), time=time)
+            for name in names:
+                same = torch.equal(getattr(base.state, name), getattr(other.state, name))
+                self.assertEqual(same, name != field, f"changing the {field} stream moved {name}")
+
+    def test_each_fisher_stream_draws_exactly_mask_count_times_k(self) -> None:
+        gens = [_gen(s) for s in (1, 2, 3, 4)]
+        self._sample(generators=gens)
+        mask, upper = self.batch["atom_mask"], upper_pair_mask(self.batch["pair_mask"])
+        for generator, count, k in ((gens[1], int(mask.sum()), 5), (gens[2], int(mask.sum()), 3),
+                                    (gens[3], int(upper.sum()), 5)):
+            reference = _gen(int(generator.initial_seed()))
+            torch.rand((count, k), generator=reference)
+            self.assertTrue(torch.equal(generator.get_state(), reference.get_state()))
+
+    def test_padded_width_does_not_shift_the_fisher_streams(self) -> None:
+        time = torch.tensor([0.3, 0.6, 0.9])
+        narrow = make_full_batch([3, 6, 4], width=6)
+        wide = {k: v.clone() for k, v in narrow.items()}
+        b, n = narrow["atom_mask"].shape
+        pad = 3
+        wide["atom_mask"] = F.pad(narrow["atom_mask"], (0, pad))
+        wide["coords"] = F.pad(narrow["coords"], (0, 0, 0, pad))
+        wide["atom_types"] = F.pad(narrow["atom_types"], (0, pad))
+        wide["charges"] = F.pad(narrow["charges"], (0, pad))
+        wide["bonds"] = F.pad(narrow["bonds"], (0, pad, 0, pad))
+        wide["pair_mask"] = default_pair_mask(wide["atom_mask"])
+        a = self._sample(batch=narrow, time=time)
+        c = self._sample(batch=wide, time=time)
+        for name in self.FIELDS:
+            wide_field = getattr(c.state, name)
+            narrow_field = getattr(a.state, name)
+            trimmed = wide_field[:, :n, :n] if name == "bond_features" else wide_field[:, :n]
+            self.assertTrue(torch.equal(trimmed, narrow_field), name)
+            self.assertFalse(bool(wide_field[:, n:].any()), name)
+
+    def test_sphere_network_input_changes_only_the_categorical_features(self) -> None:
+        sphere = JointMolecularFisherPath(fisher_config=FisherPathConfig(network_input="sphere"))
+        a = self._sample()
+        c = self._sample(path=sphere)
+        self.assertTrue(torch.equal(a.time, c.time))
+        self.assertTrue(torch.equal(a.state.coords, c.state.coords))
+        self.assertTrue(torch.equal(a.bond_source, c.bond_source))
+        for name in self.FIELDS:
+            self.assertFalse(torch.equal(getattr(a.state, name), getattr(c.state, name)), name)
+            self.assertTrue(torch.equal(getattr(c.state, name) ** 2, getattr(a.state, name)), name)
+
+    def test_input_never_carries_clean_one_hot_labels_before_t_one(self) -> None:
+        noisy = self._sample(time=torch.tensor([0.1, 0.5, 0.99]))
+        mask, pairs = self.batch["atom_mask"], self.batch["pair_mask"]
+        for features, valid in ((noisy.state.atom_features, mask), (noisy.state.charge_features, mask),
+                                (noisy.state.bond_features, pairs)):
+            self.assertTrue(bool((features[valid].max(dim=-1).values < 1.0).all()))
+
+    def test_one_atom_molecules_draw_no_bond_prior(self) -> None:
+        batch = make_full_batch([1, 1])
+        gens = [_gen(s) for s in (1, 2, 3, 4)]
+        bond_before = gens[3].get_state()
+        noisy = self._sample(batch=batch, generators=gens)
+        self.assertTrue(torch.equal(gens[3].get_state(), bond_before))
+        self.assertFalse(bool(noisy.state.bond_features.any()))
+
+    def test_rejects_bad_shapes_and_class_counts(self) -> None:
+        b = self.batch
+        with self.assertRaises(ValueError):
+            JointMolecularFisherPath(charge_classes=1)
+        with self.assertRaises(ValueError):
+            self.path.sample(b["coords"], b["atom_types"], b["charges"], b["bonds"][:, :-1], b["atom_mask"],
+                             b["atom_counts"])
+        with self.assertRaises(ValueError):
+            self._sample(time=torch.tensor([0.5, 0.5]))
+
+
+class _FisherProbeModel(_FullZeroModel):
+    """Logits that read the categorical state, so the CE depends on the Fisher draws."""
+
+    def forward(self, state, time):
+        b, n = state.atom_mask.shape
+        bond = state.bond_features * 3.0
+        return SimpleNamespace(
+            coord_velocity=state.coords * 0.5 + 0 * self.weight,
+            atom_logits=state.atom_features * 4.0 + 0 * self.weight,
+            charge_logits=state.charge_features * 2.0 + 0 * self.weight,
+            bond_logits=bond + 0 * self.weight,
+        )
+
+
+class JointMolecularFisherObjectiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.objective = JointMolecularFisherObjective()
+        self.device = torch.device("cpu")
+
+    def test_terms_streams_and_name(self) -> None:
+        self.assertEqual(JointMolecularFisherObjective.terms, ("coord", "atom", "charge", "bond"))
+        self.assertEqual(JointMolecularFisherObjective.streams,
+                         ("coordinate", "fisher", "charge_fisher", "bond_fisher"))
+        self.assertEqual(JointMolecularFisherObjective.name, "joint_coordinate_atom_charge_bond_fisher")
+
+    def test_loss_is_the_weighted_sum_of_four_logged_terms(self) -> None:
+        weights = LossWeights(coord=0.5, atom=2.0, charge=3.0, bond=0.25)
+        objective = JointMolecularFisherObjective(weights=weights)
+        batch = make_full_batch([3, 6, 4])
+        report = objective.loss(small_model(), objective.prepare_batch(batch, self.device), fisher_generators())
+        self.assertEqual(report.enabled_terms, ("coord", "atom", "charge", "bond"))
+        expected = 0.5 * report.coord + 2.0 * report.atom + 3.0 * report.charge + 0.25 * report.bond
+        self.assertTrue(torch.allclose(report.total, expected))
+        self.assertEqual((report.molecules, report.valid_atoms, report.valid_pairs), (3, 13, 3 + 15 + 6))
+        self.assertTrue(all(bool(torch.isfinite(v)) for v in (report.coord, report.atom, report.charge,
+                                                              report.bond)))
+        report.total.backward()
+
+    def test_categorical_terms_are_the_hand_computed_cross_entropy(self) -> None:
+        # §22: the Fisher terms are the same CE Phase 5 minimises, on a different state.
+        batch = make_full_batch([3, 6, 4, 2])
+        model = _FisherProbeModel()
+        prepared = self.objective.prepare_batch(batch, self.device)
+        report = self.objective.loss(model, prepared, fisher_generators(5, 6, 7, 8))
+        noisy = self.objective.path.sample(
+            prepared.coords, prepared.atom_types, prepared.charges, prepared.bonds, prepared.atom_mask,
+            prepared.atom_counts, prepared.pair_mask, coordinate_generator=_gen(5), fisher_generator=_gen(6),
+            charge_fisher_generator=_gen(7), bond_fisher_generator=_gen(8))
+        prediction = model(noisy.state, noisy.time)
+        mask = prepared.atom_mask
+        self.assertTrue(torch.equal(report.atom, categorical_cross_entropy(
+            prediction.atom_logits, prepared.atom_types, mask=mask)))
+        self.assertTrue(torch.equal(report.charge, categorical_cross_entropy(
+            prediction.charge_logits, prepared.charges, mask=mask)))
+        self.assertTrue(torch.equal(report.bond, categorical_cross_entropy(
+            prediction.bond_logits, prepared.bonds, mask=noisy.upper_mask)))
+        self.assertTrue(torch.equal(report.coord, mse(prediction.coord_velocity, noisy.coord_target, mask=mask)))
+
+    def test_coordinate_term_and_stream_are_bitwise_phase5(self) -> None:
+        batch = make_full_batch([3, 6, 4, 5])
+        gumbel = JointMolecularObjective()
+        fisher_gens = fisher_generators(7, 8, 9, 10)
+        gumbel_gens = full_generators(7, 8, 9, 10)
+        a = self.objective.loss(_FullZeroModel(), self.objective.prepare_batch(batch, self.device), fisher_gens)
+        b = gumbel.loss(_FullZeroModel(), gumbel.prepare_batch(batch, self.device), gumbel_gens)
+        self.assertTrue(torch.equal(a.coord, b.coord))
+        self.assertTrue(torch.equal(fisher_gens["coordinate"].get_state(), gumbel_gens["coordinate"].get_state()))
+        # Zero logits are the uniform prediction whatever the state: CE = log K on every field.
+        self.assertTrue(torch.equal(a.atom, b.atom))
+        self.assertAlmostEqual(float(a.charge), float(torch.log(torch.tensor(3.0))), places=5)
+        self.assertAlmostEqual(float(a.bond), float(torch.log(torch.tensor(5.0))), places=5)
+
+    def test_does_not_consume_any_gumbel_stream(self) -> None:
+        batch = make_full_batch([3, 4])
+        report = self.objective.loss(_FullZeroModel(), self.objective.prepare_batch(batch, self.device),
+                                     fisher_generators())
+        self.assertTrue(bool(torch.isfinite(report.total)))
+        with self.assertRaises(KeyError):
+            self.objective.loss(_FullZeroModel(), self.objective.prepare_batch(batch, self.device),
+                                full_generators())
+
+    def test_prepare_batch_is_the_phase5_preparation(self) -> None:
+        batch = make_full_batch([3, 4])
+        gumbel = JointMolecularObjective()
+        a = self.objective.prepare_batch(batch, self.device)
+        b = gumbel.prepare_batch(batch, self.device)
+        for name in ("coords", "atom_mask", "atom_counts", "pair_mask", "atom_types", "charges", "bonds"):
+            self.assertTrue(torch.equal(getattr(a, name), getattr(b, name)), name)
+        asymmetric = dict(batch, bonds=batch["bonds"].clone())
+        asymmetric["bonds"][1, 0, 2] = (asymmetric["bonds"][1, 2, 0] + 1) % 5
+        for objective in (self.objective, gumbel):
+            with self.assertRaisesRegex(ValueError, "symmetric"):
+                objective.prepare_batch(asymmetric, self.device)
+            with self.assertRaises(ValueError):
+                objective.prepare_batch({k: v for k, v in batch.items() if k != "charges"}, self.device)
+
+    def test_metadata_publishes_fisher_config_and_never_gumbel_config(self) -> None:
+        config = FisherPathConfig(inference_field="mixture_logs")
+        meta = JointMolecularFisherObjective(fisher_config=config, weights=LossWeights(atom=0.2)).metadata()
+        self.assertEqual(meta["objective"], "joint_coordinate_atom_charge_bond_fisher")
+        self.assertEqual(meta["loss_terms"], ["coord", "atom", "charge", "bond"])
+        self.assertEqual(meta["loss_weights"], {"coord": 1.0, "atom": 0.2, "charge": 1.0, "bond": 1.0})
+        self.assertEqual(meta["fisher_path_config"], config.to_dict())
+        self.assertEqual(meta["coordinate_path_config"], {"sigma_coord": 1.0})
+        self.assertNotIn("gumbel_path_config", meta)
+        self.assertNotIn("loss_time_weighting", meta)
+        self.assertEqual(set(meta["rng_streams"]), {"coordinate", "fisher", "charge_fisher", "bond_fisher"})
+        # The Phase 5 objective's metadata gains nothing (§18.3).
+        self.assertNotIn("fisher_path_config", JointMolecularObjective().metadata())
+
+    def test_metadata_keys_match_phase5_except_the_path_config(self) -> None:
+        fisher = set(self.objective.metadata())
+        gumbel = set(JointMolecularObjective().metadata())
+        self.assertEqual(fisher - gumbel, {"fisher_path_config"})
+        self.assertEqual(gumbel - fisher, {"gumbel_path_config"})
 
 
 class LossCompositionTests(unittest.TestCase):

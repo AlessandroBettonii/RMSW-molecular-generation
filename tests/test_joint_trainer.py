@@ -1,13 +1,17 @@
-"""Trainer with the Phase 4 and Phase 5 joint objectives: epochs, validation, checkpoints, resume."""
+"""Trainer with the Phase 4, Phase 5 and Fisher-Flow joint objectives: epochs, validation, checkpoints, resume."""
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import torch
 
+from flows.categorical.fisher_rao_flow import FisherPathConfig
 from flows.categorical.gumbel_flow import GumbelPathConfig
 from training.losses import (
     LossTimeWeighting,
@@ -17,11 +21,17 @@ from training.losses import (
     per_molecule_coordinate_velocity_loss,
     per_molecule_cross_entropy,
 )
-from training.objectives import CoordinateObjective, JointCoordinateAtomObjective, JointMolecularObjective
+from training.objectives import (
+    CoordinateObjective,
+    JointCoordinateAtomObjective,
+    JointMolecularFisherObjective,
+    JointMolecularObjective,
+)
 from training.trainer import (
     TrainingConfig,
     fit_coordinate_flow,
     fit_joint_flow,
+    fit_molecular_fisher_flow,
     fit_molecular_flow,
     read_checkpoint,
     train_epoch,
@@ -87,12 +97,14 @@ class JointValidationTests(unittest.TestCase):
 
     def test_stream_seeds_are_distinct(self) -> None:
         config = TrainingConfig()
-        # Phase 4's coordinate and gumbel seeds are unchanged by Phase 5's two new streams.
+        # Phase 4's coordinate and gumbel seeds are unchanged by Phase 5's and Fisher-Flow's new streams.
         self.assertEqual(config.training_stream_seeds(),
-                         {"coordinate": 101, "gumbel": 401, "charge_gumbel": 601, "bond_gumbel": 701})
+                         {"coordinate": 101, "gumbel": 401, "charge_gumbel": 601, "bond_gumbel": 701,
+                          "fisher": 801, "charge_fisher": 811, "bond_fisher": 821})
         self.assertEqual(config.validation_stream_seeds(),
                          {"coordinate": 1_000_003, "gumbel": 1_000_506,
-                          "charge_gumbel": 1_000_610, "bond_gumbel": 1_000_712})
+                          "charge_gumbel": 1_000_610, "bond_gumbel": 1_000_712,
+                          "fisher": 1_000_806, "charge_fisher": 1_000_816, "bond_fisher": 1_000_826})
         with self.assertRaises(ValueError):
             TrainingConfig(coordinate_seed=5, gumbel_seed=5)
 
@@ -173,8 +185,9 @@ class Phase5SeedTests(unittest.TestCase):
         self.assertEqual((recorded["charge_gumbel_seed"], recorded["bond_gumbel_seed"]), (611, 711))
         self.assertEqual((recorded["validation_charge_gumbel_seed"], recorded["validation_bond_gumbel_seed"]),
                          (1_000_013 + 607, 1_000_013 + 709))
-        self.assertEqual(len(set(config.training_stream_seeds().values())), 4)
-        self.assertEqual(len(set(config.validation_stream_seeds().values())), 4)
+        # Seven streams since Fisher-Flow (FISHER_FLOW_IMPLEMENTATION.md §28.8); all distinct.
+        self.assertEqual(len(set(config.training_stream_seeds().values())), 7)
+        self.assertEqual(len(set(config.validation_stream_seeds().values())), 7)
 
     def test_colliding_seeds_are_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -248,6 +261,232 @@ class Phase5FitTests(unittest.TestCase):
                                    _constant_lr_config(epochs=None, max_optimizer_steps=2),
                                    loss_weights=LossWeights(atom=0.2), device="cpu",
                                    checkpoint_dir=directory, resume_from=Path(directory) / "last.pt")
+
+
+FISHER_STREAMS = ("coordinate", "fisher", "charge_fisher", "bond_fisher")
+GUMBEL_STREAMS = ("coordinate", "gumbel", "charge_gumbel", "bond_gumbel")
+FISHER_SEED_KEYS = ("fisher_seed", "charge_fisher_seed", "bond_fisher_seed", "validation_fisher_seed",
+                    "validation_charge_fisher_seed", "validation_bond_fisher_seed")
+
+
+class FisherSeedTests(unittest.TestCase):
+    def test_fisher_seeds_resolve_distinctly_and_are_recorded(self) -> None:
+        recorded = TrainingConfig(seed=10).to_dict()
+        self.assertEqual((recorded["fisher_seed"], recorded["charge_fisher_seed"], recorded["bond_fisher_seed"]),
+                         (811, 821, 831))
+        self.assertEqual((recorded["validation_fisher_seed"], recorded["validation_charge_fisher_seed"],
+                          recorded["validation_bond_fisher_seed"]),
+                         (1_000_013 + 803, 1_000_013 + 813, 1_000_013 + 823))
+        explicit = TrainingConfig(fisher_seed=5, validation_bond_fisher_seed=6)
+        self.assertEqual(explicit.training_stream_seeds()["fisher"], 5)
+        self.assertEqual(explicit.validation_stream_seeds()["bond_fisher"], 6)
+
+    def test_colliding_or_invalid_fisher_seeds_are_rejected(self) -> None:
+        for bad in ({"fisher_seed": 401}, {"charge_fisher_seed": 101}, {"bond_fisher_seed": 811},
+                    {"validation_fisher_seed": 1_000_506}, {"validation_bond_fisher_seed": 1_000_816},
+                    {"fisher_seed": -1}, {"charge_fisher_seed": True}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                TrainingConfig(**bad)
+
+
+def _fit_two_steps(fit_function, directory: str, **kwargs) -> dict:
+    model = small_model()
+    fit_function(model, _full_loader(), _full_loader(seed=10), _constant_lr_config(epochs=None, max_optimizer_steps=2),
+                 device="cpu", checkpoint_dir=directory, **kwargs)
+    return read_checkpoint(Path(directory) / "last.pt")
+
+
+class FisherFitTests(unittest.TestCase):
+    """Fisher-Flow run 1 through the trainer (FISHER_FLOW_IMPLEMENTATION.md §17.4.4, §17.4.8, §18)."""
+
+    def test_a_two_step_fit_checkpoints_the_fisher_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            model = small_model()
+            heads = {name: getattr(model, f"{name}_head").projection[-1].weight.detach().clone()
+                     for name in ("atom", "charge", "bond")}
+            history = fit_molecular_fisher_flow(model, _full_loader(), _full_loader(seed=10),
+                                                _constant_lr_config(epochs=None, max_optimizer_steps=2),
+                                                device="cpu", checkpoint_dir=directory, log_interval=1)
+            checkpoint = read_checkpoint(Path(directory) / "last.pt")
+        self.assertEqual(checkpoint["format_version"], 1)
+        self.assertEqual(checkpoint["objective"], "joint_coordinate_atom_charge_bond_fisher")
+        self.assertEqual(checkpoint["loss_terms"], ["coord", "atom", "charge", "bond"])
+        self.assertEqual(checkpoint["fisher_path_config"], FisherPathConfig().to_dict())
+        self.assertNotIn("gumbel_path_config", checkpoint)
+        self.assertEqual(checkpoint["loss_weights"], LossWeights().to_dict())
+        self.assertNotIn("loss_time_weighting", checkpoint)
+        for stream in FISHER_STREAMS:
+            self.assertIn(f"{stream}_generator", checkpoint["rng_state"])
+        for stream in GUMBEL_STREAMS[1:]:
+            self.assertNotIn(f"{stream}_generator", checkpoint["rng_state"])
+        training = checkpoint["training_config"]
+        self.assertEqual([training[key] for key in FISHER_SEED_KEYS],
+                         [801, 811, 821, 1_000_806, 1_000_816, 1_000_826])
+        self.assertEqual(training["gumbel_seed"], 401)  # recorded, unused (§18.4)
+        train = history[0]["train"]
+        self.assertEqual(set(train), {"coord", "atom", "charge", "bond", "total", "molecules", "valid_atoms",
+                                      "valid_pairs", "optimizer_steps"})
+        self.assertEqual(train["valid_pairs"], 6 + 15 + 10 + 3 + 1)
+        for name, before in heads.items():
+            self.assertFalse(torch.equal(before, getattr(model, f"{name}_head").projection[-1].weight), name)
+
+    def test_validation_is_repeatable_and_reports_four_terms(self) -> None:
+        seeds = TrainingConfig().validation_stream_seeds()
+        objective = JointMolecularFisherObjective()
+        result = validate_epoch(small_model(), _full_loader(), device="cpu", objective=objective, seeds=seeds)
+        self.assertEqual(set(result), {"coord", "atom", "charge", "bond", "total", "molecules", "valid_atoms",
+                                       "valid_pairs"})
+        self.assertEqual(result, validate_epoch(small_model(), _full_loader(), device="cpu",
+                                                objective=objective, seeds=seeds))
+
+    def test_coordinate_stream_is_phase5s_after_a_two_step_fit(self) -> None:
+        # §17.4.8: the draws are paired; the coordinate *loss* is not (the model reads the categorical state).
+        with tempfile.TemporaryDirectory() as fisher_dir, tempfile.TemporaryDirectory() as gumbel_dir:
+            fisher = _fit_two_steps(fit_molecular_fisher_flow, fisher_dir)
+            gumbel = _fit_two_steps(fit_molecular_flow, gumbel_dir)
+        self.assertTrue(torch.equal(fisher["rng_state"]["coordinate_generator"],
+                                    gumbel["rng_state"]["coordinate_generator"]))
+        self.assertEqual(fisher["training_config"], gumbel["training_config"])
+        self.assertEqual(fisher["model_config"], gumbel["model_config"])
+
+    def test_resume_continues_exactly(self) -> None:
+        straight = small_model()
+        fit_molecular_fisher_flow(straight, _full_loader(), None,
+                                  _constant_lr_config(epochs=None, max_optimizer_steps=5), device="cpu")
+        with tempfile.TemporaryDirectory() as directory:
+            _fit_two_steps(fit_molecular_fisher_flow, directory)
+            resumed = small_model()
+            torch.manual_seed(123)  # global RNG must come from the checkpoint, not from here
+            fit_molecular_fisher_flow(resumed, _full_loader(), _full_loader(seed=10),
+                                      _constant_lr_config(epochs=None, max_optimizer_steps=5), device="cpu",
+                                      checkpoint_dir=directory, resume_from=Path(directory) / "last.pt")
+        expected, actual = _weights(straight), _weights(resumed)
+        for name in expected:
+            self.assertTrue(torch.allclose(expected[name], actual[name], atol=1e-6), name)
+
+    def test_resume_across_the_two_four_field_objectives_is_refused_both_ways(self) -> None:
+        for first, second in ((fit_molecular_flow, fit_molecular_fisher_flow),
+                              (fit_molecular_fisher_flow, fit_molecular_flow)):
+            with tempfile.TemporaryDirectory() as directory:
+                _fit_two_steps(first, directory)
+                with self.assertRaisesRegex(ValueError, "objective"):
+                    second(small_model(), _full_loader(), _full_loader(seed=10),
+                           _constant_lr_config(epochs=None, max_optimizer_steps=3), device="cpu",
+                           checkpoint_dir=directory, resume_from=Path(directory) / "last.pt")
+
+    def test_resume_refuses_a_different_fisher_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            _fit_two_steps(fit_molecular_fisher_flow, directory)
+            with self.assertRaisesRegex(ValueError, "fisher_path_config"):
+                fit_molecular_fisher_flow(small_model(), _full_loader(), _full_loader(seed=10),
+                                          _constant_lr_config(epochs=None, max_optimizer_steps=3),
+                                          fisher_config=FisherPathConfig(prior="uniform_simplex"), device="cpu",
+                                          checkpoint_dir=directory, resume_from=Path(directory) / "last.pt")
+
+    def test_a_phase5_checkpoint_written_before_the_fisher_seeds_still_resumes(self) -> None:
+        # A Phase 5 last.pt predates the six Fisher seed fields; training_config is not part of the
+        # resume check, so it must still resume under JointMolecularObjective (§17.4.4).
+        with tempfile.TemporaryDirectory() as directory:
+            last = Path(directory) / "last.pt"
+            _fit_two_steps(fit_molecular_flow, directory)
+            checkpoint = read_checkpoint(last)
+            for key in FISHER_SEED_KEYS:
+                del checkpoint["training_config"][key]
+            torch.save(checkpoint, last)
+            resumed = small_model()
+            history = fit_molecular_flow(resumed, _full_loader(), _full_loader(seed=10),
+                                         _constant_lr_config(epochs=None, max_optimizer_steps=3), device="cpu",
+                                         checkpoint_dir=directory, resume_from=last)
+            after = read_checkpoint(last)
+        self.assertEqual(history[-1]["global_step"], 3)
+        self.assertEqual(after["objective"], "joint_coordinate_atom_charge_bond")
+        self.assertEqual(after["training_config"]["fisher_seed"], 801)
+
+
+def _load_training_script():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "train_joint_baseline.py"
+    spec = importlib.util.spec_from_file_location("train_joint_baseline_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _synthetic_split(*_args, limit=None, **_kwargs):
+    """Stand-in for ``_prepare_split``: a few prepared molecules, no QM9 file needed."""
+    molecules = []
+    for index, count in enumerate((4, 6, 5, 3, 7)):
+        batch = make_full_batch([count], seed=index)
+        molecules.append(SimpleNamespace(atom_count=count, atom_types=batch["atom_types"][0],
+                                         charges=batch["charges"][0], bonds=batch["bonds"][0]))
+    return SimpleNamespace(source_path=Path("synthetic")), molecules
+
+
+class TrainingScriptPathTests(unittest.TestCase):
+    """``scripts/train_joint_baseline.py --path`` (FISHER_FLOW_IMPLEMENTATION.md §17.4.6)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.script = _load_training_script()
+
+    def _run(self, *argv: str) -> dict:
+        calls: dict = {}
+
+        def capture(name):
+            def fit(model, train_loader, validation_loader, config, **kwargs):
+                calls.update(fit=name, state=_weights(model), config=config, kwargs=kwargs)
+            return fit
+
+        script = self.script
+        with mock.patch.object(script, "_prepare_split", _synthetic_split), \
+                mock.patch.object(script, "fit_molecular_flow", capture("molecular")), \
+                mock.patch.object(script, "fit_molecular_fisher_flow", capture("fisher")), \
+                mock.patch.object(script, "fit_joint_flow", capture("joint")), \
+                mock.patch("builtins.print"):
+            script.main(["--device", "cpu", "--num-layers", "2", "--hidden-dim", "16",
+                         "--max-optimizer-steps", "2", *argv])
+        return calls
+
+    def test_fisher_path_builds_the_fisher_objective_with_phase5s_settings(self) -> None:
+        fisher = self._run("--path", "fisher", "--fields", "all")
+        self.assertEqual(fisher["fit"], "fisher")
+        self.assertEqual(fisher["kwargs"]["fisher_config"], FisherPathConfig())
+        self.assertNotIn("gumbel_config", fisher["kwargs"])
+        self.assertEqual(fisher["kwargs"]["loss_weights"], LossWeights())
+        self.assertFalse(fisher["kwargs"]["time_weighting"].enabled)
+        statistics = fisher["kwargs"]["run_metadata"]["train_class_statistics"]
+        self.assertNotIn("target_win_rate", statistics["bond"])  # a Gumbel quantity
+
+    def test_initial_parameters_and_config_are_equal_for_both_paths(self) -> None:
+        fisher = self._run("--path", "fisher", "--fields", "all")
+        gumbel = self._run("--fields", "all")
+        self.assertEqual(gumbel["fit"], "molecular")
+        self.assertEqual(gumbel["kwargs"]["gumbel_config"], GumbelPathConfig())
+        self.assertEqual(fisher["config"], gumbel["config"])
+        self.assertEqual(set(fisher["state"]), set(gumbel["state"]))
+        for name, value in gumbel["state"].items():
+            self.assertTrue(torch.equal(value, fisher["state"][name]), name)
+
+    def test_gumbel_flags_keep_their_defaults_and_values(self) -> None:
+        self.assertEqual(self._run("--fields", "all")["kwargs"]["gumbel_config"], GumbelPathConfig())
+        custom = self._run("--beta", "3.0", "--sampler-init", "uniform")["kwargs"]["gumbel_config"]
+        self.assertEqual((custom.beta, custom.init, custom.tau_max), (3.0, "uniform", 10.0))
+
+    def test_fisher_refuses_every_second_change(self) -> None:
+        refused = (
+            (["--path", "fisher"], "--fields all"),
+            (["--path", "fisher", "--fields", "all", "--beta", "2.0"], "--beta"),
+            (["--path", "fisher", "--fields", "all", "--tau-max", "5"], "--tau-max"),
+            (["--path", "fisher", "--fields", "all", "--lambda-decay", "3"], "--lambda-decay"),
+            (["--path", "fisher", "--fields", "all", "--sampler-init", "gumbel"], "--sampler-init"),
+            (["--path", "fisher", "--fields", "all", "--bond-weight", "2.0"], "loss weight"),
+            (["--path", "fisher", "--fields", "all", "--coord-weight", "3.0"], "loss weight"),
+            (["--path", "fisher", "--fields", "all", "--time-weighting", "flowmol"], "time-weighting"),
+        )
+        for argv, message in refused:
+            with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, message):
+                self.script.check_fisher_arguments(self.script.parse_args(argv))
+        self.script.check_fisher_arguments(self.script.parse_args(["--path", "fisher", "--fields", "all"]))
+        self.script.check_fisher_arguments(self.script.parse_args(["--beta", "3.0", "--bond-weight", "2.0"]))
 
 
 # Upstream's QM9 loss weights (olsdavis/fisher-flow, configs/experiment/qm_clean_sfm.yaml).

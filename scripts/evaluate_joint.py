@@ -54,6 +54,24 @@ Two questions from the implementation plan:
    count histogram), endpoint margins, and how often the two starts decode to
    the same atom types.
 
+**Fisher-Flow checkpoints** (objective ``joint_coordinate_atom_charge_bond_fisher``,
+``md/FISHER_FLOW_IMPLEMENTATION.md`` §17.4.6) get the same report with these
+differences, and the Gumbel report is unchanged:
+
+* the fixed-draw losses use ``JointMolecularFisherPath`` with the checkpoint's
+  validation Fisher seeds; the coordinate validation seed is the same, so the
+  per-``t`` coordinate MSE is paired draw for draw with Phase 5's;
+* ``own_state_posterior`` is omitted for all three fields (§26 item 10);
+  ``marginal`` stays.  ``fisher_diagnostics`` adds each term's share from
+  ``t < 1/2`` and the per-field ``max |logit|`` by time bin (§23.1).  Read the
+  class-resolved rows with §14.1: above ``t ~ 0.52`` recall is ~1 by
+  construction;
+* ``--inits`` is ``uniform_sphere`` only, and the checkpoint is sampled once
+  per ``--inference-fields`` value (default ``eq28`` and ``mixture_logs``,
+  §28.6) from identical counts, coordinate noise and categorical priors;
+  ``generated`` is keyed by inference field and ``paired_inference_fields``
+  compares the two.  ``eq28`` is the primary sampler.
+
 Example::
 
     python scripts/evaluate_joint.py checkpoints/joint-coord-atom/best.pt \\
@@ -114,10 +132,20 @@ from evaluation.stability_metrics import (  # noqa: E402
     stability_variants,
 )
 from flows.atom_count_prior import EmpiricalCountPrior  # noqa: E402
+from flows.categorical.fisher_rao_flow import FISHER_INITIALIZATIONS, INFERENCE_FIELDS, FisherPathConfig  # noqa: E402
 from flows.categorical.gumbel_flow import INITIALIZATIONS, GumbelPathConfig  # noqa: E402
-from flows.joint_path import JointCoordinateAtomPath, JointMolecularPath  # noqa: E402
+from flows.joint_path import JointCoordinateAtomPath, JointMolecularFisherPath, JointMolecularPath  # noqa: E402
 from flows.coordinate_flow import CoordinatePathConfig  # noqa: E402
-from flows.sampler import EulerSamplerConfig, JointSamplerConfig, sample_coordinates, sample_molecules  # noqa: E402
+from flows.sampler import (  # noqa: E402
+    FISHER_INIT,
+    EulerSamplerConfig,
+    FisherSamplerConfig,
+    JointSamplerConfig,
+    empty_fisher_field_diagnostics,
+    merge_fisher_field_diagnostics,
+    sample_coordinates,
+    sample_molecules,
+)
 from models.molecular_generator import EGNNConfig, MolecularGenerator  # noqa: E402
 from qm9_bucket_sampler import BucketBatchSampler  # noqa: E402
 from qm9_data_loader import DEFAULT_QM9_DATA_DIR, load_qm9_split  # noqa: E402
@@ -126,7 +154,10 @@ from training.losses import per_molecule_cross_entropy, per_molecule_mse  # noqa
 from training.objectives import coordinate_only_model_state  # noqa: E402
 from training.trainer import load_checkpoint, read_checkpoint  # noqa: E402
 
-JOINT_OBJECTIVES = ("joint_coordinate_atom", "joint_coordinate_atom_charge_bond")
+FISHER_OBJECTIVE = "joint_coordinate_atom_charge_bond_fisher"
+JOINT_OBJECTIVES = ("joint_coordinate_atom", "joint_coordinate_atom_charge_bond", FISHER_OBJECTIVE)
+GUMBEL_DEFAULT_INITS = ["gumbel", "uniform"]
+FISHER_DEFAULT_INFERENCE_FIELDS = ["eq28", "mixture_logs"]  # eq28 first: the primary sampler (§28.6)
 COORDINATE_OBJECTIVE = "coordinate_velocity_mse"
 CATEGORICAL_SEED_OFFSET = 1_000_000  # atom stream, as in Phase 4
 CHARGE_SEED_OFFSET = 2_000_000
@@ -143,7 +174,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_QM9_DATA_DIR)
     parser.add_argument("--num-samples", type=int, default=1000)
     parser.add_argument("--steps", type=int, default=100)
-    parser.add_argument("--inits", nargs="+", choices=sorted(INITIALIZATIONS), default=["gumbel", "uniform"])
+    parser.add_argument("--inits", nargs="+", choices=sorted(INITIALIZATIONS | FISHER_INITIALIZATIONS),
+                        help="categorical starts: gumbel/uniform for a Gumbel checkpoint (default both), "
+                             f"{FISHER_INIT} for a Fisher checkpoint (the only one)")
+    parser.add_argument("--inference-fields", nargs="+", choices=sorted(INFERENCE_FIELDS),
+                        help="Fisher checkpoints only: inference fields to sample, each from the same counts and "
+                             f"draws (default: {' '.join(FISHER_DEFAULT_INFERENCE_FIELDS)})")
     parser.add_argument("--batch-size", type=int, default=250, help="sampling chunk size")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--validation-molecules", type=int,
@@ -187,8 +223,29 @@ def parse_args() -> argparse.Namespace:
         raise ValueError("--noise-tolerance-sigmas must be non-negative")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError(f"CUDA device requested but unavailable: {args.device}")
-    args.inits = list(dict.fromkeys(args.inits))
     return args
+
+
+def resolve_sampling_variants(args: argparse.Namespace, fisher: bool) -> list[str]:
+    """Fill ``--inits`` / ``--inference-fields`` for the checkpoint's path; return the sample labels.
+
+    A Gumbel checkpoint is sampled once per init and the labels are the init
+    names (unchanged).  A Fisher checkpoint has one start, ``uniform_sphere``,
+    and is sampled once per inference field, which labels its samples.
+    """
+    if fisher:
+        inits = list(dict.fromkeys(args.inits or [FISHER_INIT]))
+        if inits != [FISHER_INIT]:
+            raise ValueError(f"a Fisher checkpoint has one start, --inits {FISHER_INIT}; got {inits}")
+        args.inits = inits
+        args.inference_fields = list(dict.fromkeys(args.inference_fields or FISHER_DEFAULT_INFERENCE_FIELDS))
+        return list(args.inference_fields)
+    if args.inference_fields is not None:
+        raise ValueError("--inference-fields applies to Fisher checkpoints only")
+    args.inits = list(dict.fromkeys(args.inits or GUMBEL_DEFAULT_INITS))
+    if FISHER_INIT in args.inits:
+        raise ValueError(f"--inits {FISHER_INIT} applies to Fisher checkpoints only")
+    return list(args.inits)
 
 
 # --------------------------------------------
@@ -320,35 +377,54 @@ def validation_losses(model, coordinate_model, val_molecules, metadata, train_fr
     loader = DataLoader(val_molecules, batch_sampler=sampler, collate_fn=collate_molecules)
     device = torch.device(args.device)
     full = "bond" in (metadata.get("loss_terms") or [])
+    fisher = metadata.get("objective") == FISHER_OBJECTIVE
     coordinate_generator = torch.Generator(device=device).manual_seed(int(training["validation_seed"]))
-    gumbel_generator = torch.Generator(device=device).manual_seed(int(training["validation_gumbel_seed"]))
     coordinate_config = CoordinatePathConfig(**metadata["coordinate_path_config"])
-    gumbel_config = GumbelPathConfig(**metadata["gumbel_path_config"])
+    if fisher:
+        # Same coordinate validation seed as Phase 5: the coordinate draws are paired with its evaluation.
+        path = JointMolecularFisherPath(coordinate_config, FisherPathConfig(**metadata["fisher_path_config"]))
+        fisher_generators = {
+            argument: torch.Generator(device=device).manual_seed(int(training[key]))
+            for argument, key in (("fisher_generator", "validation_fisher_seed"),
+                                  ("charge_fisher_generator", "validation_charge_fisher_seed"),
+                                  ("bond_fisher_generator", "validation_bond_fisher_seed"))
+        }
+    else:
+        gumbel_generator = torch.Generator(device=device).manual_seed(int(training["validation_gumbel_seed"]))
+        gumbel_config = GumbelPathConfig(**metadata["gumbel_path_config"])
+        if full:
+            path = JointMolecularPath(coordinate_config, gumbel_config)
+            categorical = path.categorical
+            charge_generator = torch.Generator(device=device).manual_seed(
+                int(training["validation_charge_gumbel_seed"]))
+            bond_generator = torch.Generator(device=device).manual_seed(int(training["validation_bond_gumbel_seed"]))
+        else:
+            path = JointCoordinateAtomPath(coordinate_config, gumbel_config)
+            categorical = path.atoms
     if full:
-        path = JointMolecularPath(coordinate_config, gumbel_config)
-        categorical = path.categorical
-        charge_generator = torch.Generator(device=device).manual_seed(int(training["validation_charge_gumbel_seed"]))
-        bond_generator = torch.Generator(device=device).manual_seed(int(training["validation_bond_gumbel_seed"]))
         # Clamped: a small --train-subset can lack a rare class entirely.
         log_charge_prior = torch.log(phase5_frequencies["charge"].clamp_min(1e-12).to(device=device,
                                                                                    dtype=torch.float32))
         log_bond_prior = torch.log(phase5_frequencies["bond"].clamp_min(1e-12).to(device=device,
                                                                                dtype=torch.float32))
-    else:
-        path = JointCoordinateAtomPath(coordinate_config, gumbel_config)
-        categorical = path.atoms
     # Clamped for the same reason as the charge/bond priors; a no-op on the full split (every class occurs).
     log_prior = torch.log(train_frequencies.clamp_min(1e-12).to(device=device, dtype=torch.float32))
 
+    # own_state_posterior has no molecular Fisher analogue in hand: omitted, not substituted (§26 item 10).
+    own_state = not fisher
     collected: dict[str, list[torch.Tensor]] = {"time": [], "coord": [], "atom": [], "atom_marginal": [],
                                                  "atom_own_state_posterior": [], "atom_accuracy": []}
+    if not own_state:
+        del collected["atom_own_state_posterior"]
     if full:
         for name in ("charge", "charge_marginal", "charge_own_state_posterior", "bond", "bond_marginal",
                      "bond_own_state_posterior", "bond_bonded_only"):
-            collected[name] = []
+            if own_state or not name.endswith("_own_state_posterior"):
+                collected[name] = []
         variables: dict[str, list[torch.Tensor]] = {name: [] for name in (
             "charge_time", "charge_predicted", "charge_label",
             "bond_time", "bond_predicted", "bond_label", "bond_nll")}
+    logit_maxima: dict[str, list[torch.Tensor]] = {"atom": [], "charge": [], "bond": []}
     if coordinate_model is not None:
         collected["coord_coordinate_only"] = []
     for batch in loader:
@@ -357,7 +433,12 @@ def validation_losses(model, coordinate_model, val_molecules, metadata, train_fr
         counts = batch["atom_counts"].to(device)
         pair_mask = batch["pair_mask"].to(device)
         labels = batch["atom_types"].to(device)
-        if full:
+        if fisher:
+            charges = batch["charges"].to(device)
+            bonds = batch["bonds"].to(device)
+            noisy = path.sample(coords, labels, charges, bonds, mask, counts, pair_mask,
+                                coordinate_generator=coordinate_generator, **fisher_generators)
+        elif full:
             charges = batch["charges"].to(device)
             bonds = batch["bonds"].to(device)
             noisy = path.sample(coords, labels, charges, bonds, mask, counts, pair_mask,
@@ -370,30 +451,39 @@ def validation_losses(model, coordinate_model, val_molecules, metadata, train_fr
         coord, _ = per_molecule_mse(prediction.coord_velocity, noisy.coord_target, mask=mask)
         atom, _ = per_molecule_cross_entropy(prediction.atom_logits, labels, mask=mask)
         marginal, _ = per_molecule_cross_entropy(log_prior.expand(*mask.shape, -1), labels, mask=mask)
-        likelihood = categorical.class_log_likelihood(noisy.state.atom_features, noisy.time, mask)
-        own_state, _ = per_molecule_cross_entropy(likelihood + log_prior, labels, mask=mask)
         correct = ((prediction.atom_logits.argmax(-1) == labels) & mask).sum(1).float() / counts.float()
-        for name, value in (("time", noisy.time), ("coord", coord), ("atom", atom), ("atom_marginal", marginal),
-                            ("atom_own_state_posterior", own_state), ("atom_accuracy", correct)):
+        atom_values = [("time", noisy.time), ("coord", coord), ("atom", atom), ("atom_marginal", marginal)]
+        if own_state:
+            likelihood = categorical.class_log_likelihood(noisy.state.atom_features, noisy.time, mask)
+            atom_posterior, _ = per_molecule_cross_entropy(likelihood + log_prior, labels, mask=mask)
+            atom_values.append(("atom_own_state_posterior", atom_posterior))
+        for name, value in (*atom_values, ("atom_accuracy", correct)):
             collected[name].append(value.double().cpu())
+        if fisher:
+            for name, logits, field_mask in (("atom", prediction.atom_logits, mask),
+                                             ("charge", prediction.charge_logits, mask),
+                                             ("bond", prediction.bond_logits, noisy.upper_mask)):
+                magnitude = logits.abs().amax(dim=-1) * field_mask
+                logit_maxima[name].append(magnitude.flatten(1).amax(dim=1).double().cpu())
         if full:
             upper = noisy.upper_mask
             bonded = upper & (bonds > 0)
-            charge_likelihood = categorical.class_log_likelihood(noisy.state.charge_features, noisy.time, mask)
-            bond_likelihood = categorical.class_log_likelihood(noisy.state.bond_features, noisy.time, upper)
             terms = {
                 "charge": per_molecule_cross_entropy(prediction.charge_logits, charges, mask=mask),
                 "charge_marginal": per_molecule_cross_entropy(log_charge_prior.expand(*mask.shape, -1), charges,
                                                               mask=mask),
-                "charge_own_state_posterior": per_molecule_cross_entropy(charge_likelihood + log_charge_prior,
-                                                                         charges, mask=mask),
                 "bond": per_molecule_cross_entropy(prediction.bond_logits, bonds, mask=upper),
                 "bond_marginal": per_molecule_cross_entropy(log_bond_prior.expand(*upper.shape, -1), bonds,
                                                             mask=upper),
-                "bond_own_state_posterior": per_molecule_cross_entropy(bond_likelihood + log_bond_prior, bonds,
-                                                                       mask=upper),
                 "bond_bonded_only": per_molecule_cross_entropy(prediction.bond_logits, bonds, mask=bonded),
             }
+            if own_state:
+                charge_likelihood = categorical.class_log_likelihood(noisy.state.charge_features, noisy.time, mask)
+                bond_likelihood = categorical.class_log_likelihood(noisy.state.bond_features, noisy.time, upper)
+                terms["charge_own_state_posterior"] = per_molecule_cross_entropy(
+                    charge_likelihood + log_charge_prior, charges, mask=mask)
+                terms["bond_own_state_posterior"] = per_molecule_cross_entropy(
+                    bond_likelihood + log_bond_prior, bonds, mask=upper)
             for name, (value, has_entries) in terms.items():
                 collected[name].append(_nan_outside(value, has_entries).double().cpu())
             atom_time = noisy.time[:, None].expand_as(mask)
@@ -415,8 +505,14 @@ def validation_losses(model, coordinate_model, val_molecules, metadata, train_fr
 
     values = {name: torch.cat(parts) for name, parts in collected.items()}
     times = values.pop("time")
-    streams = {"coordinate_seed": int(training["validation_seed"]),
-               "gumbel_seed": int(training["validation_gumbel_seed"])}
+    if fisher:
+        streams = {"coordinate_seed": int(training["validation_seed"]),
+                   "fisher_seed": int(training["validation_fisher_seed"]),
+                   "charge_fisher_seed": int(training["validation_charge_fisher_seed"]),
+                   "bond_fisher_seed": int(training["validation_bond_fisher_seed"])}
+    else:
+        streams = {"coordinate_seed": int(training["validation_seed"]),
+                   "gumbel_seed": int(training["validation_gumbel_seed"])}
     result = {
         "molecules": int(times.numel()),
         "batch_size": batch_size,
@@ -426,9 +522,10 @@ def validation_losses(model, coordinate_model, val_molecules, metadata, train_fr
         "checkpoint_validation_metrics": (metadata.get("metrics") or {}).get("validation"),
         "by_time": _bin_means(times, values, args.time_bins),
     }
-    if full:
+    if full and not fisher:
         streams["charge_gumbel_seed"] = int(training["validation_charge_gumbel_seed"])
         streams["bond_gumbel_seed"] = int(training["validation_bond_gumbel_seed"])
+    if full:
         flat = {name: torch.cat(parts) for name, parts in variables.items()}
         result["class_resolved"] = {
             "note": "argmax of the model's clean-class prediction on fixed validation draws; accuracy is "
@@ -440,7 +537,48 @@ def validation_losses(model, coordinate_model, val_molecules, metadata, train_fr
             "bond_pooled_ce_late_t": _pooled_bond_ce(flat["bond_nll"][flat["bond_time"] >= 0.9].double(),
                                                      flat["bond_label"][flat["bond_time"] >= 0.9]),
         }
+    if fisher:
+        result["class_resolved"]["fisher_note"] = (
+            "Fisher path: above t ~ 0.52 the clean class is identifiable from the variable's own state "
+            "(§14.1), so recall there is ~1 by construction; only the t < 1/2 rows carry information, and "
+            "they score a different prediction problem from the Gumbel rows (I14): diagnostics, not the "
+            "cross-path verdict")
+        result["own_state_posterior"] = "omitted for Fisher checkpoints (§26 item 10)"
+        result["fisher_diagnostics"] = fisher_validation_diagnostics(
+            times, values, {name: torch.cat(parts) for name, parts in logit_maxima.items()}, args.time_bins)
     return result
+
+
+def fisher_validation_diagnostics(times: torch.Tensor, values: dict[str, torch.Tensor],
+                                  logit_maxima: dict[str, torch.Tensor], bins: int) -> dict:
+    """§23.1 on the fixed validation draws: each term's share from ``t < 1/2`` and ``max |logit|`` by time bin.
+
+    Under the unsmoothed Fisher path the context-free floor is exactly 0 above
+    ``t = 1/2`` (§14.4), so a term's share from the lower half should be about
+    1.  The training loss never clamps logits; a ``max |logit|`` rising toward
+    float32 overflow is the early warning (R14).
+    """
+    lower = times < 0.5
+    share = {}
+    for name in ("coord", "atom", "charge", "bond"):
+        value = values[name]
+        present = ~torch.isnan(value)
+        total = float(value[present].sum())
+        share[name] = float(value[present & lower].sum()) / total if total > 0 else None
+    edges = torch.linspace(0, 1, bins + 1, dtype=torch.float64)
+    index = torch.clamp((times * bins).long(), max=bins - 1)
+    by_time = []
+    for b in range(bins):
+        selected = index == b
+        row = {"t_low": float(edges[b]), "t_high": float(edges[b + 1]), "molecules": int(selected.sum())}
+        for name, maxima in logit_maxima.items():
+            row[f"{name}_max_abs_logit"] = float(maxima[selected].max()) if bool(selected.any()) else None
+        by_time.append(row)
+    return {
+        "share_of_term_below_half": share,
+        "max_abs_logit": {name: float(maxima.max()) for name, maxima in logit_maxima.items()},
+        "max_abs_logit_by_time": by_time,
+    }
 
 
 # --------------------------------------------
@@ -460,14 +598,17 @@ def _merge_field_diagnostics(total: dict, part: dict) -> None:
     total["min_entry"] = min(total["min_entry"], part["min_entry"])
 
 
-def generate(model, counts: torch.Tensor, config: JointSamplerConfig, args,
+def generate(model, counts: torch.Tensor, config: JointSamplerConfig | FisherSamplerConfig, args,
              trained_terms: list[str] | None = None) -> dict:
     """Chunk ``k`` uses coordinate seed ``seed + k`` and atom seed ``seed + 1e6 + k``.
 
     With charges and bonds enabled, their starts use ``seed + 2e6 + k`` and
     ``seed + 3e6 + k``, so the coordinate and atom draws are the same as a
-    Phase 4 evaluation at the same ``--seed``.
+    Phase 4 evaluation at the same ``--seed``.  A Fisher config uses the same
+    seeds for its sphere priors, so it samples from Phase 5's coordinate
+    prior noise and atom counts.
     """
+    fisher = isinstance(config, FisherSamplerConfig)
     device = torch.device(args.device)
     fields = config.categorical_fields
     n = int(counts.max())
@@ -481,7 +622,7 @@ def generate(model, counts: torch.Tensor, config: JointSamplerConfig, args,
     empty = {"projection_activations": 0, "max_projection_shift": 0.0, "max_tangency_error": 0.0,
              "min_entry": 0.0, "max_sum_error": 0.0}
     diagnostics = dict(empty)
-    per_field = {name: dict(empty) for name in fields}
+    per_field = {name: empty_fisher_field_diagnostics() if fisher else dict(empty) for name in fields}
     max_bond_asymmetry = 0.0 if "bond" in fields else None
     started = wallclock.perf_counter()
     for chunk_index, chunk in _chunks(counts, args.batch_size):
@@ -500,7 +641,10 @@ def generate(model, counts: torch.Tensor, config: JointSamplerConfig, args,
         margin[chunk, :width] = out.atom_margin.double().cpu()
         _merge_field_diagnostics(diagnostics, {key: getattr(out, key) for key in empty})
         for name, part in out.per_field.items():
-            _merge_field_diagnostics(per_field[name], part)
+            if fisher:
+                merge_fisher_field_diagnostics(per_field[name], part)
+            else:
+                _merge_field_diagnostics(per_field[name], part)
         if charges is not None:
             charges[chunk, :width] = out.charges.cpu()
             charge_margin[chunk, :width] = out.charge_margin.double().cpu()
@@ -514,6 +658,10 @@ def generate(model, counts: torch.Tensor, config: JointSamplerConfig, args,
     mask = torch.arange(n)[None, :] < counts[:, None]
     diagnostics["per_field"] = per_field
     diagnostics["max_bond_asymmetry"] = max_bond_asymmetry
+    if fisher:
+        diagnostics.update(path="fisher", init=config.init, inference_field=config.inference_field,
+                           note="flat keys are the atom field's sphere analogues: orthant repairs, relative "
+                                "tangency, sphere min entry before repair, |sum p - 1|")
     return {"coords": coords, "types": types, "margin": margin, "mask": mask, "charges": charges,
             "charge_margin": charge_margin, "bonds": bonds, "bond_margin": bond_margin,
             "seconds": wallclock.perf_counter() - started, "diagnostics": diagnostics}
@@ -602,6 +750,8 @@ def main() -> None:
 
     model, metadata = _load_model(args.checkpoint, JOINT_OBJECTIVES, args.device)
     model_config = model.config
+    fisher = metadata.get("objective") == FISHER_OBJECTIVE
+    variants = resolve_sampling_variants(args, fisher)
     loss_terms = list(metadata.get("loss_terms") or ["coord", "atom"])
     full = "bond" in loss_terms
     fields = ("atom", "charge", "bond") if full else ("atom",)
@@ -609,7 +759,11 @@ def main() -> None:
     print(f"Joint checkpoint: {model_config.num_layers} layers, hidden {model_config.hidden_dim}, "
           f"{sum(p.numel() for p in model.parameters()) / 1e6:.2f}M parameters, "
           f"step {metadata.get('global_step')}", flush=True)
-    gumbel = GumbelPathConfig(**metadata["gumbel_path_config"])
+    path_config_key = "fisher_path_config" if fisher else "gumbel_path_config"
+    if fisher:
+        fisher_config = FisherPathConfig(**metadata["fisher_path_config"])
+    else:
+        gumbel = GumbelPathConfig(**metadata["gumbel_path_config"])
     sigma = float(metadata["coordinate_path_config"]["sigma_coord"])
     coordinate_model, coordinate_metadata = None, None
     if args.coordinate_checkpoint is not None:
@@ -685,13 +839,20 @@ def main() -> None:
     _, matched_types, matched_mask = _reference(train, matched)
     reference_diversity = diversity_summary(matched_types, matched_mask)
 
-    # ---- 2. sampling from both starts on identical counts and coordinate noise ----
+    # ---- 2. sampling from both starts (Fisher: each inference field) on identical counts and noise ----
     samples: dict[str, dict] = {}
-    for init in args.inits:
-        config = JointSamplerConfig.build(gumbel, steps=args.steps, init=init, sigma_coord=sigma,
-                                          max_atoms=model_config.max_atoms, categorical_fields=fields)
-        print(f"Sampling {args.num_samples} molecules, init={init}, {args.steps} steps ...", flush=True)
-        samples[init] = generate(model, counts, config, args, trained_terms=loss_terms)
+    for variant in variants:
+        if fisher:
+            config = FisherSamplerConfig.build(fisher_config, steps=args.steps, inference_field=variant,
+                                               sigma_coord=sigma, max_atoms=model_config.max_atoms,
+                                               categorical_fields=fields)
+            label = f"init={FISHER_INIT}, inference_field={variant}"
+        else:
+            config = JointSamplerConfig.build(gumbel, steps=args.steps, init=variant, sigma_coord=sigma,
+                                              max_atoms=model_config.max_atoms, categorical_fields=fields)
+            label = f"init={variant}"
+        print(f"Sampling {args.num_samples} molecules, {label}, {args.steps} steps ...", flush=True)
+        samples[variant] = generate(model, counts, config, args, trained_terms=loss_terms)
     coordinate_only = None
     if coordinate_model is not None:
         print("Sampling the coordinate-only model on the same counts and prior noise ...", flush=True)
@@ -714,6 +875,9 @@ def main() -> None:
             "geometry_vs_reference": compare_to_reference(stats, reference_geometry),
             "chemistry": chemistry_report(out["coords"], out["types"], out["mask"], args),
         }
+        if fisher:
+            results[init]["init"] = FISHER_INIT
+            results[init]["inference_field"] = init
         if out["charges"] is not None and out["bonds"] is not None:
             results[init]["phase5"] = phase5_chemistry(out["coords"], out["types"], out["mask"], out["charges"],
                                                        out["bonds"])
@@ -726,15 +890,21 @@ def main() -> None:
                                                                     args.tie_tolerance)
     paired = None
     if len(samples) == 2:
-        a, b = (samples[init] for init in args.inits)
+        a, b = (samples[variant] for variant in variants)
         mask = a["mask"]
         same_atoms = ((a["types"] == b["types"]) & mask).sum().item() / mask.sum().item()
         same_sequences = ((a["types"] == b["types"]) | ~mask).all(dim=1).double().mean().item()
         same_compositions = sum(x == y for x, y in zip(molecule_compositions(a["types"], mask),
                                                        molecule_compositions(b["types"], mask))) / mask.shape[0]
-        paired = {"inits": args.inits, "identical_atom_fraction": same_atoms,
+        paired = {"inference_fields" if fisher else "inits": variants, "identical_atom_fraction": same_atoms,
                   "identical_sequence_fraction": same_sequences,
                   "identical_composition_fraction": same_compositions}
+        if fisher:
+            for name in ("charges", "bonds"):
+                left, right = a[name], b[name]
+                valid = mask if name == "charges" else upper_valid_pairs(mask)
+                paired[f"identical_{name[:-1]}_fraction"] = ((left == right) & valid).sum().item() / max(
+                    1, valid.sum().item())
     coordinate_only_report = None
     if coordinate_only is not None:
         stats = point_cloud_statistics(coordinate_only["coords"], coordinate_only["mask"], geometry)
@@ -758,7 +928,7 @@ def main() -> None:
         # num_layers and hidden_dim are swept, so the JSON must be self-describing.
         "checkpoint_model_config": metadata.get("model_config"),
         "checkpoint_model_parameter_count": sum(p.numel() for p in model.parameters()),
-        "gumbel_path_config": metadata["gumbel_path_config"],
+        path_config_key: metadata[path_config_key],
         "objective": metadata.get("objective"),
         "loss_terms": loss_terms,
         "categorical_fields": list(fields),
@@ -801,9 +971,16 @@ def main() -> None:
             "phase5": reference_phase5,
         },
         "generated": results,
-        "paired_inits": paired,
+        ("paired_inference_fields" if fisher else "paired_inits"): paired,
         "coordinate_only_samples": coordinate_only_report,
     }
+    if fisher:
+        report["sampling_variants"] = {
+            "init": FISHER_INIT, "inference_fields": variants, "primary": "eq28",
+            "note": "one checkpoint sampled under each inference field from identical counts, coordinate "
+                    "noise and categorical priors; §22.5.1 is judged on eq28, the others are reported beside "
+                    "it (§28.6)",
+        }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2))
     if args.save_samples is not None:
@@ -822,22 +999,28 @@ def main() -> None:
         print(f"  coord MSE: joint {overall['coord']:.4f}"
               + (f" | coordinate-only {overall['coord_coordinate_only']:.4f}"
                  if "coord_coordinate_only" in overall else ""))
-        print(f"  atom CE:   joint {overall['atom']:.4f} | own-state posterior "
-              f"{overall['atom_own_state_posterior']:.4f}"
+        own = lambda name: (f" | own-state posterior {overall[name]:.4f}" if name in overall else "")  # noqa: E731
+        print(f"  atom CE:   joint {overall['atom']:.4f}{own('atom_own_state_posterior')}"
               f" | marginal {overall['atom_marginal']:.4f} | accuracy {overall['atom_accuracy']:.4f}")
         print("  by t:   " + " ".join(f"[{row['t_low']:.1f}) c={_fmt(row['coord'], 2)} a={_fmt(row['atom'], 2)}"
                                       for row in validation["by_time"]))
         if "charge" in overall:
-            print(f"  charge CE: {overall['charge']:.4f} | own-state posterior "
-                  f"{overall['charge_own_state_posterior']:.4f} | marginal {overall['charge_marginal']:.4f}")
-            print(f"  bond CE:   {overall['bond']:.4f} | own-state posterior {overall['bond_own_state_posterior']:.4f}"
+            print(f"  charge CE: {overall['charge']:.4f}{own('charge_own_state_posterior')}"
+                  f" | marginal {overall['charge_marginal']:.4f}")
+            print(f"  bond CE:   {overall['bond']:.4f}{own('bond_own_state_posterior')}"
                   f" | marginal {overall['bond_marginal']:.4f} | bonded pairs only {overall['bond_bonded_only']:.4f}")
             resolved = validation["class_resolved"]
             for name in ("charge", "bond"):
-                for row in resolved[name][-1:]:  # the latest time group
+                # The latest time group; under Fisher the earliest, since t >= 1/2 is ~1 by construction.
+                for row in resolved[name][1:2] if fisher else resolved[name][-1:]:
                     print(f"  {name} recall/precision at t in [{row['t_low']:.1f}, {row['t_high']:.1f}]: "
                           + " ".join(f"{symbol}={_fmt(entry['recall'], 2)}/{_fmt(entry['precision'], 2)}"
                                      for symbol, entry in row["classes"].items()))
+        if fisher:
+            extra = validation["fisher_diagnostics"]
+            print("  share of each term from t < 1/2: " + " ".join(
+                f"{name}={_fmt(value)}" for name, value in extra["share_of_term_below_half"].items())
+                  + " | max |logit| " + " ".join(f"{name}={value:.1f}" for name, value in extra["max_abs_logit"].items()))
     print(f"\nTrain atom-type frequencies: "
           + " ".join(f"{s}={p:.3f}" for s, p in zip(ATOM_SYMBOLS, train_frequencies.tolist())))
     print(f"\nReference chemistry ({reference_chemistry['molecules']} train molecules, metric calibration):"
@@ -861,14 +1044,21 @@ def main() -> None:
         diversity, margin = value["diversity"], value["endpoint_margin"]
         freqs = " ".join(f"{s}={p:.3f}" for s, p in value["atom_type_frequencies"].items())
         h = value["type_conditioned_neighbours"]["H"]
-        print(f"\ninit={init}: {freqs} | TV {value['atom_type_tv_to_train']:.3f}")
+        heading = f"inference_field={init} (init={FISHER_INIT})" if fisher else f"init={init}"
+        print(f"\n{heading}: {freqs} | TV {value['atom_type_tv_to_train']:.3f}")
         print(f"  distinct compositions {diversity['distinct_compositions']}/{diversity['samples']}"
               f" (excess over counts {diversity['excess_distinct_compositions']})"
               f" | distinct sequences {diversity['distinct_sequences']}"
               f" | within-count modal share {diversity['within_count_modal_share']:.3f}")
+        repair = "orthant repairs" if fisher else "SIMPLEXPROJ"
         print(f"  margin mean {margin['mean']:.3f} min {margin['min']:.2e} near-ties {margin['near_ties']}"
-              f" | SIMPLEXPROJ {value['sampler_diagnostics']['projection_activations']}"
+              f" | {repair} {value['sampler_diagnostics']['projection_activations']}"
               f" | max tangency {value['sampler_diagnostics']['max_tangency_error']:.1e}")
+        if fisher:
+            for name, entry in value["sampler_diagnostics"]["per_field"].items():
+                print(f"  {name:6s} infeasible-state {entry['infeasible_state_rate']:.4f} | feasibility violations "
+                      f"{entry['feasibility_violation_rate']:.4f} | decode agreement {entry['decode_agreement']:.4f}"
+                      f" | max |logit| {entry['max_abs_logit']:.1f} | max norm error {entry['max_norm_error']:.1e}")
         if h.get("atoms"):
             print(f"  H nearest neighbour: median {h['nn_distance_median']:.3f} Å, "
                   f"H-H {h['nn_type_fraction']['H']:.3f} (train H-H "
@@ -921,7 +1111,7 @@ def main() -> None:
         print("  single fragment at: "
               + " ".join(f"{t}Å={r:.3f}" for t, r in coordinate_only_report["geometric_connectivity"].items()))
     if paired is not None:
-        print(f"\nPaired {paired['inits'][0]} vs {paired['inits'][1]}: identical atoms "
+        print(f"\nPaired {variants[0]} vs {variants[1]}: identical atoms "
               f"{paired['identical_atom_fraction']:.3f}, sequences {paired['identical_sequence_fraction']:.3f}, "
               f"compositions {paired['identical_composition_fraction']:.3f}")
     print(f"\nWrote {args.output}")
