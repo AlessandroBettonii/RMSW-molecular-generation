@@ -56,7 +56,7 @@ EXPECTED_CONFIG = {
     "training_target": "xdot_explicit",
     "schedule": "identity",
     "coefficient_clamp": 1.0,
-    "inference_field": "eq28",
+    "inference_field": "mixture_logs",
     "steps": 100,
     "decoder": "argmax",
     "renormalize": True,
@@ -398,7 +398,7 @@ class MarginalFieldTests(unittest.TestCase):
         p = torch.distributions.Dirichlet(torch.full((5,), 0.7, dtype=torch.float64)).sample((20_000,))
         mask = _ones(20_000)
         a = FisherRaoPath(FisherPathConfig(inference_field="mixture_logs")).marginal_field(x, p, 0.0, mask)
-        b = FisherRaoPath().marginal_field(x, p, 0.0, mask)
+        b = FisherRaoPath(FisherPathConfig(inference_field="eq28")).marginal_field(x, p, 0.0, mask)
         cosine = (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1))
         mean_angle = float(torch.rad2deg(torch.arccos(cosine.clamp(-1, 1))).mean())
         self.assertGreater(mean_angle, 5.0)
@@ -738,10 +738,10 @@ class StepTests(unittest.TestCase):
         self.assertEqual([round(c, 4) for c in raw], [0.6662, 0.9997, 1.9998])
         self.assertEqual([identity.step_coefficient(i, 100) for i in (97, 98, 99)], [1 / 3, 0.5, 1.0])
 
-    def test_a_fixed_target_is_reached_exactly_under_both_schedules(self) -> None:  # M10
+    def test_a_fixed_target_is_reached_exactly_under_both_schedules(self) -> None:  # M10, the eq28 step
         for schedule in ("identity", "cosine"):
             for k in (5, 3):
-                path = FisherRaoPath(FisherPathConfig(schedule=schedule))
+                path = FisherRaoPath(FisherPathConfig(schedule=schedule, inference_field="eq28"))
                 generator = torch.Generator().manual_seed(112)
                 mask = _ones(256)
                 state = path.initial_state(mask, k, torch.float64, generator=generator)
@@ -789,7 +789,8 @@ class SamplerTests(unittest.TestCase):
         self.assertEqual(a.init, "uniform_orthant")
         self.assertTrue(torch.equal(self.path.decode(a.sphere_state, mask), self.path.decode(a.state, mask)))
 
-    def test_decoded_class_is_the_last_prediction(self) -> None:  # §14.3
+    def test_decoded_class_is_the_last_prediction(self) -> None:  # §14.3, eq28 only: its last step lands on x_hat_1
+        path = FisherRaoPath(FisherPathConfig(inference_field="eq28"))
         mask = _ones(2000, 1)
         last = {}
 
@@ -798,7 +799,7 @@ class SamplerTests(unittest.TestCase):
             last["logits"] = logits
             return logits
 
-        samples = self.path.sample(noisy, mask, 5, steps=10, generator=torch.Generator().manual_seed(2))
+        samples = path.sample(noisy, mask, 5, steps=10, generator=torch.Generator().manual_seed(2))
         self.assertTrue(torch.equal(samples.classes, last["logits"].argmax(-1)))
         self.assertEqual(samples.decode_agreement, 1.0)
 
@@ -851,8 +852,8 @@ class SyntheticRecoveryTests(unittest.TestCase):
     endpoint-parameterization bias (§10.3, R1), not a defect.
     """
 
-    def test_single_law_endpoint_plateau(self) -> None:
-        path = FisherRaoPath()
+    def test_single_law_endpoint_plateau(self) -> None:  # R1 belongs to the eq28 field (§28.5)
+        path = FisherRaoPath(FisherPathConfig(inference_field="eq28"))
         law = torch.tensor(SINGLE_LAW, dtype=torch.float64)
         mask = _ones(10_000, 1)
         for steps, prototype in PROTOTYPE_T1_ENDPOINT.items():

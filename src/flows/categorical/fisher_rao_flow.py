@@ -15,7 +15,8 @@ sphere map ``phi(p) = sqrt(p)`` (Eq. 6).  Every state is stored on the
     target     x_1 = e_k           (one-hot vertex, no smoothing, §4.2 / §8)
     path       x_t = (sin((1-t)a) x_0 + sin(t a) x_1) / sin(a),  a = angle(x_0, x_1)   (Alg. 1 l. 6)
     field      u_t = d x_t / dt   (explicit form, Alg. 1 l. 7; equals log_{x_t}(x_1)/(1-t), Eq. 7)
-    sampler    x <- exp_x( D kappa'(t)/(1-kappa(t)) log_x( sqrt(softmax(logits)) ) )          (Eq. 28)
+    sampler    x <- exp_x( D kappa'(t)/(1-kappa(t)) sum_k p_k log_x(e_k) ),  p = softmax(logits)  (mixture_logs, default)
+               x <- exp_x( D kappa'(t)/(1-kappa(t)) log_x( sqrt(softmax(logits)) ) )          (Eq. 28, inference_field='eq28')
     decoder    argmax                                                                       (§3.2)
 
 Training uses the **endpoint** parameterization (App. F.6): the network emits
@@ -157,7 +158,7 @@ class FisherPathConfig:
     training_target: str = "xdot_explicit"        # Alg. 1 l. 7; inactive under the endpoint method
     schedule: str = "identity"                    # Eq. 28 with kappa(t) = t
     coefficient_clamp: float = 1.0                # [adaptation] §12.1
-    inference_field: str = "eq28"                 # §12.2
+    inference_field: str = "mixture_logs"         # §12.2; default since 2026-12-06 (§28.10), was "eq28"
     steps: int = 100
     decoder: str = "argmax"                       # §3.2, nearest vertex
     renormalize: bool = True                      # [adaptation] §12.4

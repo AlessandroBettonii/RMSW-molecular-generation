@@ -1690,6 +1690,8 @@ Reading:
 
 ### 28.6 `mixture_logs` may achieve better results; `eq28` stays the default (2026-12-04)
 
+> **Superseded 2026-12-06 by §28.10:** `mixture_logs` is now the default and the primary sampler. The text below is kept as the record of the 2026-12-04 decision.
+
 **Decision (user).**
 - `eq28` remains the default (`FisherPathConfig.inference_field = "eq28"`) and run 1's primary sampler. §22.5.1 is judged on the `eq28` samples, with its thresholds unchanged.
 - `mixture_logs` is sampled from the **same checkpoint** and reported beside `eq28`. It needs no retraining.
@@ -1874,6 +1876,20 @@ Suite: **312 tests, OK**, unchanged. Steps 9-10 add no code under `src/`, `scrip
 - **C-b:** §28.3-28.4.
 - **F4:** the draw-level equalities are tested in §28.7-28.8. On the run itself, the evaluator's paired per-`t` coordinate validation exercises them again.
 - **C-e: open.** No results document carries the §22.5.1 rule and the §22.6 limits yet. Step 11 waits on it.
+
+### 28.10 `mixture_logs` becomes the default and the primary sampler (2026-12-06)
+
+**Decision (user), superseding §28.6.**
+- `FisherPathConfig.inference_field` now defaults to `"mixture_logs"`. The evaluator samples `mixture_logs` first and records it as `sampling_variants.primary`. `eq28` is still sampled from the same counts and noise and reported beside it.
+- **It is an inference-procedure change on the existing checkpoint.** `inference_field` is read only by the sampler. Training, the loss and the checkpoint are unchanged, and nothing is retrained.
+- **Held fixed for a fair comparison with Gumbel-Softmax:** 100 sampling steps (`--steps 100` in both `jobs/fisher_eval.slurm` and `jobs/joint_eval.slurm`), the same `c_n = min(1, 1/(N-n))` grid, 2,000 samples, seed 0 and batch 500. Decoding stays `argmax` (`decoder = "argmax"`): it is part of the evaluation protocol. Under `mixture_logs` the last step does not land exactly on the predicted vertex, so `decode_agreement` below 1 is expected (§28.6) and is not a defect.
+
+**Why.** Run 1 sampled both fields from identical noise (`FISHER_vs_GUMBEL.md` §3–§4). `mixture_logs` met all four §22.5.1 A thresholds, against one for `eq28`. It was also better on molecule stability (0.1230 vs 0.0820), charge TV (0.0009 vs 0.0241), atom-type TV (0.0115 vs 0.0365) and bond/geometry agreement. `eq28` was better on pair-distance W1 and radius of gyration. This is the toy prediction of §28.5–§28.6, confirmed on molecules.
+
+**What this does not change.**
+- **The pre-registered §22.5.1 verdict.** It was judged on `eq28` and stays as recorded (`FISHER_RESULTS.md` §5). The choice of `mixture_logs` was made after seeing both fields' numbers on the same 2,000 molecules, so its run-1 numbers carry that selection. An unbiased confirmation needs a fresh sampling seed on both arms.
+- **The outcome row.** Read on `mixture_logs`, the B rows still fail (molecule stability 0.1230 against ≥ 0.3715, atom stability 0.8643 against ≥ 0.900). The outcome would still be "trade-off", not "becomes the default path".
+- **The toy record.** `scripts/verify_fisher_flow.py` pins `eq28` on the rows it always reported as the unlabelled Fisher field. The tests that check `eq28`-only properties (exact vertex at `c = 1`, decode agreement 1, the R1 plateau) pin it as well.
 
 ## Guardrails
 

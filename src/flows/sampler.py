@@ -26,10 +26,17 @@ bitwise equal at all times and the reverse slot is never updated on its own.
 :class:`FisherSamplerConfig` instead of a :class:`JointSamplerConfig` keeps
 the coordinate update, the grid, the one model call per step, the generator
 arguments and the bond mirroring, and replaces each categorical field's
-start and update.  The start is a draw from ``U(S^{K-1}_+)``; each step is
-``x <- renormalize(exp_x(c_n log_x(sqrt(softmax(clamp(logits))))))`` with
-``c_n = min(1, 1/(N-n))`` (``inference_field="eq28"``, the default) or the
-map-then-mix field (``"mixture_logs"``).  The model reads ``p = x**2``;
+start and update.  The start is a draw from ``U(S^{K-1}_+)``; with
+``p = softmax(clamp(logits))`` and ``c_n = min(1, 1/(N-n))`` each step is
+
+* ``inference_field="mixture_logs"`` (the default since 2026-12-06,
+  ``md/FISHER_FLOW_IMPLEMENTATION.md`` §28.10), map then mix:
+  ``x <- renormalize(exp_x(c_n sum_k p_k log_x(e_k)))``;
+* ``inference_field="eq28"`` (the paper's Eq. 28), mix then map:
+  ``x <- renormalize(exp_x(c_n log_x(sqrt(p))))``.
+
+Both share the grid, the coefficients and the argmax decoder; only the
+step direction differs.  The model reads ``p = x**2``;
 ``GeneratedBatch`` holds the simplex ``p``, so downstream consumers read
 probabilities as they do for the Gumbel path.  :class:`JointSamplerConfig`
 and the Gumbel branch are unchanged.

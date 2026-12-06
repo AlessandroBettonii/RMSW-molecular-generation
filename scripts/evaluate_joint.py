@@ -67,10 +67,12 @@ differences, and the Gumbel report is unchanged:
   class-resolved rows with §14.1: above ``t ~ 0.52`` recall is ~1 by
   construction;
 * ``--inits`` is ``uniform_sphere`` only, and the checkpoint is sampled once
-  per ``--inference-fields`` value (default ``eq28`` and ``mixture_logs``,
+  per ``--inference-fields`` value (default ``mixture_logs`` and ``eq28``,
   §28.6) from identical counts, coordinate noise and categorical priors;
   ``generated`` is keyed by inference field and ``paired_inference_fields``
-  compares the two.  ``eq28`` is the primary sampler.
+  compares the two.  ``mixture_logs`` is the primary sampler (§28.10,
+  2026-12-06); ``eq28`` is reported beside it.  Both use the same step
+  count and the argmax decoder.
 
 Example::
 
@@ -157,7 +159,9 @@ from training.trainer import load_checkpoint, read_checkpoint  # noqa: E402
 FISHER_OBJECTIVE = "joint_coordinate_atom_charge_bond_fisher"
 JOINT_OBJECTIVES = ("joint_coordinate_atom", "joint_coordinate_atom_charge_bond", FISHER_OBJECTIVE)
 GUMBEL_DEFAULT_INITS = ["gumbel", "uniform"]
-FISHER_DEFAULT_INFERENCE_FIELDS = ["eq28", "mixture_logs"]  # eq28 first: the primary sampler (§28.6)
+# The primary sampler (§28.10, 2026-12-06; was eq28 under §28.6) comes first.
+FISHER_PRIMARY_INFERENCE_FIELD = "mixture_logs"
+FISHER_DEFAULT_INFERENCE_FIELDS = [FISHER_PRIMARY_INFERENCE_FIELD, "eq28"]
 COORDINATE_OBJECTIVE = "coordinate_velocity_mse"
 CATEGORICAL_SEED_OFFSET = 1_000_000  # atom stream, as in Phase 4
 CHARGE_SEED_OFFSET = 2_000_000
@@ -976,10 +980,13 @@ def main() -> None:
     }
     if fisher:
         report["sampling_variants"] = {
-            "init": FISHER_INIT, "inference_fields": variants, "primary": "eq28",
+            "init": FISHER_INIT, "inference_fields": variants,
+            "primary": FISHER_PRIMARY_INFERENCE_FIELD if FISHER_PRIMARY_INFERENCE_FIELD in variants else None,
+            "decoder": "argmax",
             "note": "one checkpoint sampled under each inference field from identical counts, coordinate "
-                    "noise and categorical priors; §22.5.1 is judged on eq28, the others are reported beside "
-                    "it (§28.6)",
+                    f"noise and categorical priors at {args.steps} steps; {FISHER_PRIMARY_INFERENCE_FIELD} is the "
+                    "primary sampler (§28.10, chosen 2026-12-06 after run 1's eq28/mixture_logs comparison); "
+                    "the pre-registered §22.5.1 verdict was recorded on eq28 and is not re-judged",
         }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2))

@@ -332,7 +332,7 @@ class FisherSamplerConfigTests(unittest.TestCase):
                          (50, 50, "mixture_logs", 10.0))
         self.assertEqual(config.categorical_fields, ("atom", "bond"))
         self.assertEqual(config.init, "uniform_sphere")
-        self.assertEqual(FisherSamplerConfig.build().inference_field, "eq28")
+        self.assertEqual(FisherSamplerConfig.build().inference_field, "mixture_logs")
         record = config.to_dict()
         self.assertIn("fisher", record)
         self.assertNotIn("gumbel", record)

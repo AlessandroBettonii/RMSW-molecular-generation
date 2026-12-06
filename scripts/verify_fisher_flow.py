@@ -368,8 +368,9 @@ def numerical_records(path: FisherRaoPath, seed: int) -> dict:
 # --------------------------------------------
 
 def fisher_toy(name: str, law: SyntheticLaw, args, seed: int) -> dict:
-    path = FisherRaoPath()
-    allow = FisherRaoPath(FisherPathConfig(off_support_policy="allow"))
+    # The unlabelled rows are the eq28 field, pinned: the default became mixture_logs on 2026-12-06 (§28.10).
+    path = FisherRaoPath(FisherPathConfig(inference_field="eq28"))
+    allow = FisherRaoPath(FisherPathConfig(off_support_policy="allow", inference_field="eq28"))
     print(f"[{name}] Fisher floors", flush=True)
     floors = loss_floors(path, law, seed)
     print(f"[{name}] Fisher oracle generation", flush=True)
@@ -396,7 +397,8 @@ def fisher_toy(name: str, law: SyntheticLaw, args, seed: int) -> dict:
 
 def rare_class_case(name: str, law: SyntheticLaw, args, seed: int) -> dict:
     out = {"law": law.flat.tolist()}
-    for label, path in (("fisher", FisherRaoPath()), ("gumbel", GumbelSoftmaxPath(GumbelPathConfig()))):
+    for label, path in (("fisher", FisherRaoPath(FisherPathConfig(inference_field="eq28"))),
+                        ("gumbel", GumbelSoftmaxPath(GumbelPathConfig()))):
         print(f"[{name}/{label}] floors", flush=True)
         floors = loss_floors(path, law, seed)
         print(f"[{name}/{label}] oracle generation", flush=True)
@@ -458,7 +460,7 @@ def main() -> None:
     args = parser.parse_args()
 
     torch.set_num_threads(max(1, min(8, torch.get_num_threads())))
-    config = FisherPathConfig()
+    config = FisherPathConfig(inference_field="eq28")  # gate C-b was recorded on eq28 (§28.10)
     report = {
         "description": "Fisher-Flow (endpoint) gate C-b: numerical records, T1/T2 toys, rare-class recovery",
         "paper": "Davis et al. 2024, arXiv:2405.14664v4 (PDF papers/3.2.Fisher.pdf)",

@@ -25,8 +25,10 @@
 # coordinate seed, so the per-t coordinate MSE is paired draw for draw.
 #
 # The checkpoint is sampled once per inference field, from identical counts,
-# coordinate noise and categorical priors (§28.6): eq28 is the primary sampler,
-# on which §22.5.1 is judged, and mixture_logs is reported beside it. The only
+# coordinate noise and categorical priors: mixture_logs is the primary sampler
+# (md/FISHER_FLOW_IMPLEMENTATION.md §28.10, 2026-12-06) and eq28 is reported
+# beside it. It is an inference-time choice: no retraining. --steps stays 100
+# for both, equal to the Gumbel arm's, and both decode by argmax. The only
 # Fisher start is uniform_sphere. The Phase 5 comparator row is its gumbel init.
 
 set -euo pipefail
@@ -69,7 +71,7 @@ python -u scripts/evaluate_joint.py "$JOINT" \
     --batch-size 500 \
     --seed 0 \
     --inits uniform_sphere \
-    --inference-fields eq28 mixture_logs \
+    --inference-fields mixture_logs eq28 \
     --output "$PHASE_DIR/${NAME}_eval.json" \
     --save-samples "$PHASE_DIR/${NAME}_samples.pt"
 
