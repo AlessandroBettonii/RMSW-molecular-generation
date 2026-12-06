@@ -10,15 +10,22 @@
 
 # Fisher-Flow evaluation: validation losses on fixed draws (paired with the
 # coordinate release checkpoint) and sampling under both inference fields.
-# Usage: sbatch jobs/fisher_eval.slurm [fisher_checkpoint.pt [coordinate_checkpoint.pt]]
+# Usage: [EVAL_SEED=N] sbatch jobs/fisher_eval.slurm [fisher_checkpoint.pt [coordinate_checkpoint.pt]]
+#
+# EVAL_SEED (default 0) seeds the atom counts, the prior noise and the validation reference
+# draws. It is independent of the checkpoint's training seed. Outputs carry both seeds:
+# the checkpoint directory name holds the training seed (..._seed<N>) and the file name adds
+# _evalseed<EVAL_SEED>. Use eval seeds at least 10 apart: chunk k of seed s is seeded s+k, so
+# seeds 0 and 1 would share noise streams. Pair a Fisher eval with the Gumbel eval of the
+# same EVAL_SEED (jobs/joint_eval.slurm).
 #
 # This is jobs/joint_eval.slurm for Fisher checkpoints
 # (md/FISHER_FLOW_IMPLEMENTATION.md §17.4.6, §21). Reports go to outputs/fisher/.
 # Gumbel checkpoints are refused here: evaluate them with jobs/joint_eval.slurm.
 #
-# Pairing with the Phase 5 report (outputs/phase5/full_L9H256_B32_S93750_eval.json):
-# --num-samples 2000, --steps 100, --batch-size 500 and --seed 0 must equal
-# joint_eval.slurm's, which passes no --seed and gets the default 0. The
+# Pairing with the Phase 5 report of the same seeds (outputs/phase5/<name>_evalseed<N>_eval.json):
+# --num-samples 2000, --steps 100, --batch-size 500 and --seed must equal
+# joint_eval.slurm's. The
 # sampling chunk k is seeded with seed + k, so the chunk size matters too.
 # With these values both reports sample from the same atom counts and the
 # same coordinate prior noise. The fixed validation draws use the same
@@ -43,6 +50,9 @@ DATA_DIR="$PROJECT_DIR/data/qm9/smol"
 JOINT="${1:-checkpoints/joint/fisher_full_L9H256_B32_S93750/best.pt}"
 COORD="${2:-checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt}"
 NAME=$(basename "$(dirname "$JOINT")")
+EVAL_SEED="${EVAL_SEED:-0}"
+case "$EVAL_SEED" in (*[!0-9]*|"") echo "ERROR: EVAL_SEED must be a non-negative integer, got '$EVAL_SEED'"; exit 1 ;; esac
+OUT="${NAME}_evalseed${EVAL_SEED}"
 
 # Path from the checkpoint itself, not from its directory name (§18.2 reader
 # rule). Read with torch alone: setting PYTHONPATH as a command prefix here
@@ -59,7 +69,7 @@ esac
 mkdir -p logs "$PHASE_DIR"
 
 echo "Hostname: $(hostname)  Date: $(date)"
-echo "Checkpoint $JOINT: objective $OBJECTIVE -> $PHASE_DIR"
+echo "Checkpoint $JOINT: objective $OBJECTIVE, eval seed $EVAL_SEED -> $PHASE_DIR/$OUT"
 nvidia-smi
 
 python -u scripts/evaluate_joint.py "$JOINT" \
@@ -69,10 +79,10 @@ python -u scripts/evaluate_joint.py "$JOINT" \
     --num-samples 2000 \
     --steps 100 \
     --batch-size 500 \
-    --seed 0 \
+    --seed "$EVAL_SEED" \
     --inits uniform_sphere \
     --inference-fields mixture_logs eq28 \
-    --output "$PHASE_DIR/${NAME}_eval.json" \
-    --save-samples "$PHASE_DIR/${NAME}_samples.pt"
+    --output "$PHASE_DIR/${OUT}_eval.json" \
+    --save-samples "$PHASE_DIR/${OUT}_samples.pt"
 
 echo "Done: $(date)"

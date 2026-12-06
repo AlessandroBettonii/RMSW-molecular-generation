@@ -18,17 +18,23 @@
 #
 # Settings come from the environment:
 #
-#   NAME      checkpoint and log directory name   (default: derived below)
+#   NAME      checkpoint and log directory name   (default: derived below,
+#             full_L<LAYERS>H<HIDDEN>_B<BATCH>_S<STEPS>_seed<SEED>)
 #   STEPS     optimizer steps                     (default: 93750)
 #   LAYERS    EGNN message-passing layers         (default: 9)
 #   HIDDEN    EGNN hidden width                   (default: 256)
 #   BATCH     batch size                          (default: 32)
 #   LR        learning rate                       (default: 1e-4)
+#   SEED      training seed: init, batch order, noise (default: 0)
 #   COORD_W, ATOM_W, CHARGE_W, BOND_W  loss weights (default: 1.0 each)
 #
 # Usage:
 #   # Run 1, the Phase 5 baseline
 #   sbatch jobs/joint_train_full.slurm
+#   # Another training seed: its own directory, log and checkpoints, all carrying _seed<N>
+#   SEED=1 sbatch --job-name=joint_full_seed1 --output=logs/joint_full_seed1_%j.out \
+#                 --error=logs/joint_full_seed1_%j.err jobs/joint_train_full.slurm
+#   (jobs/submit_seed_sweep.sh does this for the whole sweep.)
 #   # Run 2, ONLY if run 1's class-resolved diagnostics show collapse (PHASE5_PLAN.md §7, gate G4)
 #   ATOM_W=0.2 NAME=full_L9H256_B32_S93750_wA0.2 sbatch jobs/joint_train_full.slurm
 #   # Same fields at the budget recipe (4/128), if G1 goes the other way
@@ -62,6 +68,8 @@ COORD_W="${COORD_W:-1.0}"
 ATOM_W="${ATOM_W:-1.0}"
 CHARGE_W="${CHARGE_W:-1.0}"
 BOND_W="${BOND_W:-1.0}"
+SEED="${SEED:-0}"
+case "$SEED" in (*[!0-9]*|"") echo "ERROR: SEED must be a non-negative integer, got '$SEED'"; exit 1 ;; esac
 
 # A weighted run must say so in its name, or two different objectives would
 # share a directory (the trainer would refuse the resume, but only after queueing).
@@ -72,14 +80,14 @@ if [ -z "${NAME:-}" ]; then
         fi
     done
 fi
-NAME="${NAME:-full_L${LAYERS}H${HIDDEN}_B${BATCH}_S${STEPS}}"
+NAME="${NAME:-full_L${LAYERS}H${HIDDEN}_B${BATCH}_S${STEPS}_seed${SEED}}"
 
 mkdir -p logs checkpoints/joint
 DATA_DIR="$PROJECT_DIR/data/qm9/smol"
 CHECKPOINT_DIR="$PROJECT_DIR/checkpoints/joint/$NAME"
 
 echo "Hostname: $(hostname)  Date: $(date)"
-echo "Phase 5 run $NAME: steps=$STEPS layers=$LAYERS hidden=$HIDDEN batch=$BATCH lr=$LR"
+echo "Phase 5 run $NAME: steps=$STEPS layers=$LAYERS hidden=$HIDDEN batch=$BATCH lr=$LR seed=$SEED"
 echo "Loss weights: coord=$COORD_W atom=$ATOM_W charge=$CHARGE_W bond=$BOND_W"
 nvidia-smi
 
@@ -105,6 +113,7 @@ python -u scripts/train_joint_baseline.py \
     --atom-weight "$ATOM_W" \
     --charge-weight "$CHARGE_W" \
     --bond-weight "$BOND_W" \
+    --seed "$SEED" \
     --num-workers 0 \
     --log-interval 1 \
     --hash-sources \

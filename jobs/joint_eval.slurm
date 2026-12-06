@@ -10,7 +10,12 @@
 
 # Joint evaluation: validation losses on fixed draws (paired with the
 # coordinate release checkpoint) and sampling from both init values.
-# Usage: sbatch jobs/joint_eval.slurm [joint_checkpoint.pt [coordinate_checkpoint.pt]]
+# Usage: [EVAL_SEED=N] sbatch jobs/joint_eval.slurm [joint_checkpoint.pt [coordinate_checkpoint.pt]]
+#
+# EVAL_SEED (default 0, the value this job always used) seeds the atom counts and the prior
+# noise; outputs are named <checkpoint dir>_evalseed<EVAL_SEED>_{eval.json,samples.pt}, and the
+# directory name carries the training seed (..._seed<N>). Use eval seeds at least 10 apart
+# (chunk k of seed s is seeded s+k). Pair with jobs/fisher_eval.slurm at the same EVAL_SEED.
 #
 # Works for Phase 4 (coordinates + atom types) and Phase 5 (+ charges + bonds)
 # checkpoints. evaluate_joint.py reads the checkpoint's loss_terms and samples
@@ -29,6 +34,9 @@ DATA_DIR="$PROJECT_DIR/data/qm9/smol"
 JOINT="${1:-checkpoints/joint/coord_atom_B32_3M/best.pt}"
 COORD="${2:-checkpoints/release/coordinate_baseline_B_batch32_3M_best.pt}"
 NAME=$(basename "$(dirname "$JOINT")")
+EVAL_SEED="${EVAL_SEED:-0}"
+case "$EVAL_SEED" in (*[!0-9]*|"") echo "ERROR: EVAL_SEED must be a non-negative integer, got '$EVAL_SEED'"; exit 1 ;; esac
+OUT="${NAME}_evalseed${EVAL_SEED}"
 
 # Phase from the checkpoint itself, not from its directory name.  Read with torch
 # alone: the project scripts put src/ on sys.path themselves, and setting
@@ -45,7 +53,7 @@ esac
 mkdir -p logs "$PHASE_DIR"
 
 echo "Hostname: $(hostname)  Date: $(date)"
-echo "Checkpoint $JOINT: objective $OBJECTIVE -> $PHASE_DIR"
+echo "Checkpoint $JOINT: objective $OBJECTIVE, eval seed $EVAL_SEED -> $PHASE_DIR/$OUT"
 nvidia-smi
 
 python -u scripts/evaluate_joint.py "$JOINT" \
@@ -55,7 +63,8 @@ python -u scripts/evaluate_joint.py "$JOINT" \
     --num-samples 2000 \
     --steps 100 \
     --batch-size 500 \
-    --output "$PHASE_DIR/${NAME}_eval.json" \
-    --save-samples "$PHASE_DIR/${NAME}_samples.pt"
+    --seed "$EVAL_SEED" \
+    --output "$PHASE_DIR/${OUT}_eval.json" \
+    --save-samples "$PHASE_DIR/${OUT}_samples.pt"
 
 echo "Done: $(date)"

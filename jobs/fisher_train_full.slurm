@@ -19,7 +19,7 @@
 # same coordinate draws. They differ only in the categorical path.
 #
 #   *** Every default below must equal Phase 5's, or the pairing is void. ***
-#   STEPS=93750 LAYERS=9 HIDDEN=256 BATCH=32 LR=1e-4, --seed 0, all loss
+#   STEPS=93750 LAYERS=9 HIDDEN=256 BATCH=32 LR=1e-4, the same SEED, all loss
 #   weights 1.0, no time weighting. Phase 5 used joint_train_full.slurm with
 #   no overrides, which is exactly these values (its script default seed is 0).
 #
@@ -32,16 +32,21 @@
 # Settings come from the environment:
 #
 #   NAME      checkpoint and log directory name, must start with fisher_
-#             (default: fisher_full_L<LAYERS>H<HIDDEN>_B<BATCH>_S<STEPS>)
+#             (default: fisher_full_L<LAYERS>H<HIDDEN>_B<BATCH>_S<STEPS>_seed<SEED>)
 #   STEPS     optimizer steps                     (default: 93750)
 #   LAYERS    EGNN message-passing layers         (default: 9)
 #   HIDDEN    EGNN hidden width                   (default: 256)
 #   BATCH     batch size                          (default: 32)
 #   LR        learning rate                       (default: 1e-4)
+#   SEED      training seed: init, batch order, noise (default: 0). Pair a
+#             Fisher run with the Gumbel run of the SAME seed.
 #
 # Usage:
 #   # Run 1
 #   sbatch jobs/fisher_train_full.slurm
+#   # Another training seed (jobs/submit_seed_sweep.sh does this for the whole sweep)
+#   SEED=1 sbatch --job-name=fisher_full_seed1 --output=logs/fisher_full_seed1_%j.out \
+#                 --error=logs/fisher_full_seed1_%j.err jobs/fisher_train_full.slurm
 #
 # A Fisher run starts in a fresh directory (§18.4). The fisher_ prefix keeps
 # it apart from every Gumbel run, and the trainer refuses a resume across the
@@ -77,6 +82,8 @@ LAYERS="${LAYERS:-$PHASE5_LAYERS}"
 HIDDEN="${HIDDEN:-$PHASE5_HIDDEN}"
 BATCH="${BATCH:-$PHASE5_BATCH}"
 LR="${LR:-1e-4}"
+SEED="${SEED:-0}"
+case "$SEED" in (*[!0-9]*|"") echo "ERROR: SEED must be a non-negative integer, got '$SEED'"; exit 1 ;; esac
 
 # LR is not part of the derived NAME, so a non-default LR needs an explicit
 # NAME. Otherwise it would share a directory with the default run.
@@ -85,7 +92,7 @@ case "$LR" in 1e-4|1.0e-4|0.0001) LR_DEFAULT=1 ;; esac
 if [ -z "${NAME:-}" ] && [ "$LR_DEFAULT" != 1 ]; then
     echo "ERROR: a non-default LR needs an explicit NAME (e.g. NAME=fisher_full_..._lr3e-4)"; exit 1
 fi
-NAME="${NAME:-fisher_full_L${LAYERS}H${HIDDEN}_B${BATCH}_S${STEPS}}"
+NAME="${NAME:-fisher_full_L${LAYERS}H${HIDDEN}_B${BATCH}_S${STEPS}_seed${SEED}}"
 case "$NAME" in
     fisher_*) ;;
     *) echo "ERROR: NAME must start with fisher_ (a fresh directory, §18.4); got '$NAME'"; exit 1 ;;
@@ -102,9 +109,9 @@ DATA_DIR="$PROJECT_DIR/data/qm9/smol"
 CHECKPOINT_DIR="$PROJECT_DIR/checkpoints/joint/$NAME"
 
 echo "Hostname: $(hostname)  Date: $(date)"
-echo "Fisher-Flow run $NAME: steps=$STEPS layers=$LAYERS hidden=$HIDDEN batch=$BATCH lr=$LR seed=0"
+echo "Fisher-Flow run $NAME: steps=$STEPS layers=$LAYERS hidden=$HIDDEN batch=$BATCH lr=$LR seed=$SEED"
 if [ "$PAIRED" = 1 ]; then
-    echo "Recipe equals Phase 5's: paired with checkpoints/joint/full_L9H256_B32_S93750"
+    echo "Recipe equals Phase 5's: paired with checkpoints/joint/full_L9H256_B32_S93750_seed$SEED"
 else
     echo "WARNING: recipe differs from Phase 5's (steps=$PHASE5_STEPS layers=$PHASE5_LAYERS" \
          "hidden=$PHASE5_HIDDEN batch=$PHASE5_BATCH lr=1e-4). This run is NOT paired with Phase 5."
@@ -130,7 +137,7 @@ python -u scripts/train_joint_baseline.py \
     --max-optimizer-steps "$STEPS" \
     --num-layers "$LAYERS" \
     --hidden-dim "$HIDDEN" \
-    --seed 0 \
+    --seed "$SEED" \
     --num-workers 0 \
     --log-interval 1 \
     --hash-sources \
