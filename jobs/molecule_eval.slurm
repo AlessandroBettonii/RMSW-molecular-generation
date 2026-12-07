@@ -42,7 +42,9 @@ if [ "$#" -eq 0 ]; then
     echo "usage: sbatch jobs/molecule_eval.slurm SAMPLES.pt [SAMPLES.pt ...]"; exit 2
 fi
 if ! python -c "import rdkit" 2>/dev/null; then
-    echo "ERROR: RDKit is not installed in the cluster venv. Once, on a login node:"
+    echo "ERROR: RDKit is not installed in the cluster venv. Install it once from a GPU (gh200) node, not"
+    echo "the login node (x86, while the module and venv are aarch64):"
+    echo "  srun -A naiss2026-3-466-gpu -p gpu --gpus=1 -t 00:15:00 --pty bash"
     echo "  module load GPU/PyTorch/2.9.1-CUDA-12.9.1-eb && source .venv/bin/activate && pip install rdkit==2025.9.2"
     exit 1
 fi

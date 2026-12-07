@@ -51,7 +51,7 @@ except ImportError:  # the schema and metric layers stay importable without RDKi
 
 # Bumped whenever a change to this module or to decoding/schema.py could change
 # a result; it keys the training reference cache.
-DECODER_VERSION = "phase6-v1"
+DECODER_VERSION = "phase6-v2"  # v2: a RemoveHs failure is a recorded sanitization failure
 
 # The fixed descriptor list (md/PHASE6_PLAN.md §5), on the hydrogen-suppressed copy.
 DESCRIPTOR_NAMES = ("molecular_weight", "logp", "tpsa", "h_bond_donors", "h_bond_acceptors", "rotatable_bonds")
@@ -164,11 +164,21 @@ def decode_sample(sample: ValidatedSample, *, descriptors: bool = True, keep_mol
         result.failure_stage, result.failure_type, result.failure_message = (
             SANITIZATION, type(exc).__name__, str(exc).strip())
         return result
+    # SMILES and descriptors work on Chem.RemoveHs, which sanitizes the hydrogen-suppressed copy again.
+    # A molecule that sanitizes with its explicit hydrogens but not without them (seen: kekulization)
+    # has no canonical SMILES, so it cannot be scored for uniqueness or novelty: it is recorded as a
+    # sanitization failure, not repaired (J7), and one such sample never aborts the batch.
+    try:
+        smiles = canonical_smiles(sanitized)
+        mol_descriptors = molecular_descriptors(sanitized) if descriptors else None
+    except Exception as exc:  # noqa: BLE001 - recorded, not repaired (J7)
+        result.failure_stage, result.failure_type, result.failure_message = (
+            SANITIZATION, type(exc).__name__, f"after RemoveHs: {str(exc).strip()}")
+        return result
     result.sanitized = True
     result.radical_electrons = sum(atom.GetNumRadicalElectrons() for atom in sanitized.GetAtoms())
-    result.smiles = canonical_smiles(sanitized)
-    if descriptors:
-        result.descriptors = molecular_descriptors(sanitized)
+    result.smiles = smiles
+    result.descriptors = mol_descriptors
     if keep_molecule:
         result.molecule = sanitized
     return result
