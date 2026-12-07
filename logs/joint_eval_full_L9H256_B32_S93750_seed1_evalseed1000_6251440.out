@@ -1,0 +1,97 @@
+Hostname: n429  Date: Sun Dec  6 20:05:34 CET 2026
+Checkpoint checkpoints/joint/full_L9H256_B32_S93750_seed1/best.pt: objective joint_coordinate_atom_charge_bond, eval seed 1000 -> outputs/phase5/full_L9H256_B32_S93750_seed1_evalseed1000
+Sun Dec  6 20:05:34 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 580.196.07             Driver Version: 580.196.07     CUDA Version: 13.0     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GH200 120GB             On  |   00000039:01:00.0 Off |                    0 |
+| N/A   34C    P0            100W /  900W |       0MiB /  97871MiB |      0%      Default |
+|                                         |                        |             Disabled |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+Objective joint_coordinate_atom_charge_bond: sampling categorical fields ['atom', 'charge', 'bond']
+Joint checkpoint: 9 layers, hidden 256, 8.79M parameters, step 93713
+WARNING: capacity mismatch -- joint {'num_layers': 9, 'hidden_dim': 256} vs coordinate-only {'num_layers': 4, 'hidden_dim': 128}. The coordinate comparison is NOT matched; train a coordinate-only baseline at this capacity for a paired number.
+Loading QM9 train/val splits ...
+Scoring 19835 val molecules on fixed draws ...
+Scoring chemistry of 5000 reference molecules ...
+Sampling 2000 molecules, init=gumbel, 100 steps ...
+Sampling 2000 molecules, init=uniform, 100 steps ...
+Sampling the coordinate-only model on the same counts and prior noise ...
+
+Fixed-draw losses on the val split (19835 molecules)
+  coord MSE: joint 0.6766 | coordinate-only 1.0767
+  atom CE:   joint 0.1715 | own-state posterior 0.5240 | marginal 1.1057 | accuracy 0.9377
+  by t:   [0.0) c=0.71 a=0.26 [0.1) c=0.84 a=0.25 [0.2) c=0.92 a=0.25 [0.3) c=0.96 a=0.25 [0.4) c=0.93 a=0.23 [0.5) c=0.83 a=0.21 [0.6) c=0.65 a=0.15 [0.7) c=0.40 a=0.07 [0.8) c=0.23 a=0.02 [0.9) c=0.27 a=0.01
+  charge CE: 0.0166 | own-state posterior 0.0517 | marginal 0.0879
+  bond CE:   0.0725 | own-state posterior 0.2077 | marginal 0.4417 | bonded pairs only 0.3593
+  charge recall/precision at t in [0.9, 1.0]: -1=0.96/1.00 0=1.00/1.00 +1=0.96/0.97
+  bond recall/precision at t in [0.9, 1.0]: NO_BOND=1.00/1.00 SINGLE=1.00/1.00 DOUBLE=0.99/0.99 TRIPLE=1.00/1.00 AROMATIC=1.00/1.00
+
+Train atom-type frequencies: H=0.512 C=0.352 N=0.057 O=0.077 F=0.001
+
+Reference chemistry (5000 train molecules, metric calibration): atom 0.993 | molecule 0.949 | connected 1.000
+  with true charges: neutral 0.993/0.949 | charge_aware 0.980/0.752 | permissive 0.992/0.896 | true-bond valence (neutral) 0.755
+Noise tolerance of the reference geometries (true types, no bond information):
+  σ=0.00:0.993/0.949 σ=0.01:0.988/0.903 σ=0.02:0.969/0.764 σ=0.03:0.928/0.499 σ=0.05:0.784/0.083 σ=0.08:0.607/0.004 σ=0.12:0.488/0.000 σ=0.20:0.379/0.000
+  (σ Å : atom stability / molecule stability — read the model's atom stability off this ladder)
+Matched-count training reference: 232 distinct compositions of 2000 (excess over counts 211), within-count modal share 0.314
+
+init=gumbel: H=0.518 C=0.354 N=0.061 O=0.066 F=0.001 | TV 0.013
+  distinct compositions 361/2000 (excess over counts 340) | distinct sequences 2000 | within-count modal share 0.251
+  margin mean 0.509 min 2.43e-04 near-ties 2 | SIMPLEXPROJ 0 | max tangency 7.2e-07
+  H nearest neighbour: median 1.088 Å, H-H 0.002 (train H-H 0.000)
+  geometry pass 0.999 | W1 pair 0.083 | TV NN 0.107 | 47s
+  stability: atom 0.918 | molecule 0.4090 | connected 0.881 | H parity 0.699 | over/under-valent 0.038/0.044
+  single fragment at: 1.6Å=0.936 1.8Å=0.962
+  stability variants (atom/molecule): neutral 0.918/0.4090 | charge_aware 0.906/0.3130 | permissive 0.950/0.5600
+  predicted-bond valence ok: atom 0.958 | molecule 0.555 | bond graph connected 0.936 | vs geometry: precision 0.980 recall 0.994
+  bonds (all pairs): NO_BOND=0.8797 SINGLE=0.1097 DOUBLE=0.0023 TRIPLE=0.0010 AROMATIC=0.0074 | 18.9 bonds/mol | no bonds at all 0.000
+  charges: -1=0.0041 0=0.9810 +1=0.0149 | by element {'N+': 491, 'N-': 144, 'C+': 44, 'C-': 3} | net-neutral 0.723
+  margins: charge near-ties 1 | bond near-ties 6 | max bond asymmetry 0.0
+  pair distances (median [q25-q75] Å, reference in brackets):
+      C-H 1.091 [1.080-1.100] x9.12/mol  ref 1.094 [1.091-1.097]
+      C-C 1.519 [1.484-1.544] x5.83/mol  ref 1.523 [1.497-1.542]
+      H-H 1.769 [1.758-1.781] x4.32/mol  ref 1.772 [1.767-1.780]
+      C-N 1.414 [1.333-1.474] x2.02/mol  ref 1.404 [1.338-1.471]
+      C-O 1.400 [1.324-1.432] x1.71/mol  ref 1.411 [1.348-1.430]
+      H-O 0.998 [0.955-1.966] x0.56/mol  ref 0.964 [0.963-0.967]
+
+init=uniform: H=0.622 C=0.351 N=0.005 O=0.021 F=0.001 | TV 0.110
+  distinct compositions 249/2000 (excess over counts 228) | distinct sequences 1997 | within-count modal share 0.248
+  margin mean 0.336 min 3.24e-05 near-ties 34 | SIMPLEXPROJ 0 | max tangency 7.2e-07
+  H nearest neighbour: median 1.091 Å, H-H 0.056 (train H-H 0.000)
+  geometry pass 0.994 | W1 pair 0.204 | TV NN 0.196 | 47s
+  stability: atom 0.798 | molecule 0.0985 | connected 0.243 | H parity 0.499 | over/under-valent 0.023/0.179
+  single fragment at: 1.6Å=0.665 1.8Å=0.707
+  stability variants (atom/molecule): neutral 0.798/0.0985 | charge_aware 0.798/0.0985 | permissive 0.883/0.1980
+  predicted-bond valence ok: atom 0.848 | molecule 0.100 | bond graph connected 0.341 | vs geometry: precision 0.917 recall 0.960
+  bonds (all pairs): NO_BOND=0.8960 SINGLE=0.1003 DOUBLE=0.0008 TRIPLE=0.0028 AROMATIC=0.0000 | 16.3 bonds/mol | no bonds at all 0.000
+  charges: -1=0.0000 0=1.0000 +1=0.0000 | by element {} | net-neutral 1.000
+  margins: charge near-ties 0 | bond near-ties 61 | max bond asymmetry 0.0
+  pair distances (median [q25-q75] Å, reference in brackets):
+      C-H 1.096 [1.082-1.118] x11.88/mol  ref 1.094 [1.091-1.097]
+      H-H 1.772 [1.755-1.792] x7.05/mol  ref 1.772 [1.767-1.780]
+      C-C 1.488 [1.416-1.527] x5.01/mol  ref 1.523 [1.497-1.542]
+      C-O 1.403 [1.377-1.424] x0.60/mol  ref 1.411 [1.348-1.430]
+      H-O 1.889 [0.954-1.977] x0.29/mol  ref 0.964 [0.963-0.967]
+      C-N 1.423 [1.303-1.459] x0.14/mol  ref 1.404 [1.338-1.471]
+
+coordinate-only: geometry pass 0.989 | W1 pair 0.033 | TV NN 0.367
+  single fragment at: 1.6Å=0.531 1.8Å=0.751
+
+Paired gumbel vs uniform: identical atoms 0.453, sequences 0.000, compositions 0.015
+
+Wrote outputs/phase5/full_L9H256_B32_S93750_seed1_evalseed1000_eval.json
+Done: Sun Dec  6 20:08:42 CET 2026

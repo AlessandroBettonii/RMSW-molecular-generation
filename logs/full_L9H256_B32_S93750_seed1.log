@@ -1,0 +1,38 @@
+Loss weights: {'coord': 1.0, 'atom': 1.0, 'charge': 1.0, 'bond': 1.0}; time weighting: {'kind': 'none', 'clamp_min': 0.05, 'clamp_max': 1.5, 'coord_frame': 'endpoint'}
+EGNN: 9 layers, hidden 256, 8.79M parameters
+Training class statistics (96663 molecules; CE references are context-free, not floors):
+  atom   H=0.5122 C=0.3525 N=0.0566 O=0.0774 F=0.0013 | marginal CE 1.079 nats | target-win rate 0.6488
+  charge -1=0.0039 0=0.9854 +1=0.0107 | marginal CE 0.085 nats | target-win rate 0.7870
+  bond   NO_BOND=0.8820 SINGLE=0.1068 DOUBLE=0.0038 TRIPLE=0.0018 AROMATIC=0.0056 | marginal CE 0.411 nats | target-win rate 0.6488
+  Do not read a low charge term as success: a constant-neutral head scores 0.985 accuracy. Read +1/-1 recall instead.
+epoch=1 train_loss=2.330615 validation_loss=1.531747 | train coord=1.136211 atom=0.743313 charge=0.153064 bond=0.298027 | validation coord=0.975389 atom=0.371213 charge=0.048100 bond=0.137045 | valid_pairs=15266908
+epoch=2 train_loss=1.373038 validation_loss=1.274132 | train coord=0.899851 atom=0.309127 charge=0.042062 bond=0.121999 | validation coord=0.856857 atom=0.274405 charge=0.034046 bond=0.108825 | valid_pairs=15266908
+epoch=3 train_loss=1.221048 validation_loss=1.168238 | train coord=0.821712 atom=0.260977 charge=0.033475 bond=0.104885 | validation coord=0.794395 atom=0.247399 charge=0.028946 bond=0.097498 | valid_pairs=15266908
+epoch=4 train_loss=1.157095 validation_loss=1.129324 | train coord=0.789110 atom=0.241270 charge=0.029357 bond=0.097358 | validation coord=0.776512 atom=0.232327 charge=0.026548 bond=0.093937 | valid_pairs=15266908
+epoch=5 train_loss=1.116618 validation_loss=1.108139 | train coord=0.768181 atom=0.228870 charge=0.027350 bond=0.092217 | validation coord=0.767892 atom=0.223198 charge=0.026591 bond=0.090458 | valid_pairs=15266908
+epoch=6 train_loss=1.092538 validation_loss=1.088560 | train coord=0.755543 atom=0.220710 charge=0.026462 bond=0.089824 | validation coord=0.751506 atom=0.222176 charge=0.024863 bond=0.090014 | valid_pairs=15266908
+epoch=7 train_loss=1.071122 validation_loss=1.067171 | train coord=0.744619 atom=0.214328 charge=0.024837 bond=0.087337 | validation coord=0.742966 atom=0.213903 charge=0.023527 bond=0.086775 | valid_pairs=15266908
+epoch=8 train_loss=1.054701 validation_loss=1.049030 | train coord=0.736263 atom=0.209073 charge=0.024108 bond=0.085257 | validation coord=0.732604 atom=0.208953 charge=0.023482 bond=0.083991 | valid_pairs=15266908
+epoch=9 train_loss=1.046773 validation_loss=1.039943 | train coord=0.732459 atom=0.206324 charge=0.023603 bond=0.084387 | validation coord=0.726853 atom=0.206847 charge=0.022863 bond=0.083380 | valid_pairs=15266908
+epoch=10 train_loss=1.025685 validation_loss=1.043631 | train coord=0.719904 atom=0.200617 charge=0.022711 bond=0.082453 | validation coord=0.729996 atom=0.207331 charge=0.021917 bond=0.084387 | valid_pairs=15266908
+epoch=11 train_loss=1.024137 validation_loss=1.021275 | train coord=0.719614 atom=0.200049 charge=0.022161 bond=0.082313 | validation coord=0.720396 atom=0.198132 charge=0.020946 bond=0.081800 | valid_pairs=15266908
+epoch=12 train_loss=1.011549 validation_loss=1.009170 | train coord=0.712836 atom=0.196204 charge=0.021647 bond=0.080861 | validation coord=0.712320 atom=0.195959 charge=0.021108 bond=0.079782 | valid_pairs=15266908
+epoch=13 train_loss=1.002306 validation_loss=1.003153 | train coord=0.708321 atom=0.193272 charge=0.020982 bond=0.079731 | validation coord=0.708255 atom=0.194218 charge=0.020151 bond=0.080529 | valid_pairs=15266908
+epoch=14 train_loss=0.993593 validation_loss=0.994281 | train coord=0.704373 atom=0.189887 charge=0.020575 bond=0.078757 | validation coord=0.705751 atom=0.190264 charge=0.019577 bond=0.078688 | valid_pairs=15266908
+epoch=15 train_loss=0.989428 validation_loss=0.994504 | train coord=0.702542 atom=0.188496 charge=0.020227 bond=0.078163 | validation coord=0.708584 atom=0.188971 charge=0.019371 bond=0.077578 | valid_pairs=15266908
+epoch=16 train_loss=0.981571 validation_loss=0.980089 | train coord=0.697531 atom=0.186593 charge=0.020064 bond=0.077383 | validation coord=0.697740 atom=0.186592 charge=0.018822 bond=0.076935 | valid_pairs=15266908
+epoch=17 train_loss=0.978403 validation_loss=0.977306 | train coord=0.696332 atom=0.185315 charge=0.019798 bond=0.076959 | validation coord=0.697199 atom=0.184213 charge=0.018845 bond=0.077048 | valid_pairs=15266908
+epoch=18 train_loss=0.973500 validation_loss=0.977846 | train coord=0.694639 atom=0.183034 charge=0.019529 bond=0.076297 | validation coord=0.695912 atom=0.185480 charge=0.018616 bond=0.077838 | valid_pairs=15266908
+epoch=19 train_loss=0.966342 validation_loss=0.967433 | train coord=0.691015 atom=0.180693 charge=0.019069 bond=0.075566 | validation coord=0.692713 atom=0.180920 charge=0.018175 bond=0.075624 | valid_pairs=15266908
+epoch=20 train_loss=0.962175 validation_loss=0.959590 | train coord=0.688544 atom=0.179511 charge=0.018866 bond=0.075254 | validation coord=0.687403 atom=0.179624 charge=0.017854 bond=0.074709 | valid_pairs=15266908
+epoch=21 train_loss=0.954801 validation_loss=0.956293 | train coord=0.683215 atom=0.178483 charge=0.018482 bond=0.074621 | validation coord=0.686444 atom=0.177779 charge=0.017561 bond=0.074509 | valid_pairs=15266908
+epoch=22 train_loss=0.953173 validation_loss=0.952190 | train coord=0.683892 atom=0.176750 charge=0.018263 bond=0.074268 | validation coord=0.684453 atom=0.176190 charge=0.017434 bond=0.074113 | valid_pairs=15266908
+epoch=23 train_loss=0.950590 validation_loss=0.949583 | train coord=0.682674 atom=0.175626 charge=0.018157 bond=0.074133 | validation coord=0.682190 atom=0.176094 charge=0.017451 bond=0.073847 | valid_pairs=15266908
+epoch=24 train_loss=0.945324 validation_loss=0.948221 | train coord=0.679281 atom=0.174486 charge=0.017896 bond=0.073662 | validation coord=0.680704 atom=0.176690 charge=0.017182 bond=0.073644 | valid_pairs=15266908
+epoch=25 train_loss=0.943676 validation_loss=0.943012 | train coord=0.679063 atom=0.173485 charge=0.017946 bond=0.073183 | validation coord=0.679689 atom=0.173303 charge=0.016961 bond=0.073059 | valid_pairs=15266908
+epoch=26 train_loss=0.943568 validation_loss=0.941646 | train coord=0.680027 atom=0.172822 charge=0.017488 bond=0.073231 | validation coord=0.678655 atom=0.173081 charge=0.016828 bond=0.073083 | valid_pairs=15266908
+epoch=27 train_loss=0.936955 validation_loss=0.940167 | train coord=0.675511 atom=0.171254 charge=0.017660 bond=0.072530 | validation coord=0.677856 atom=0.172668 charge=0.016740 bond=0.072903 | valid_pairs=15266908
+epoch=28 train_loss=0.935220 validation_loss=0.938956 | train coord=0.674763 atom=0.170532 charge=0.017609 bond=0.072316 | validation coord=0.677394 atom=0.172114 charge=0.016680 bond=0.072769 | valid_pairs=15266908
+epoch=29 train_loss=0.937511 validation_loss=0.937858 | train coord=0.676608 atom=0.170983 charge=0.017268 bond=0.072651 | validation coord=0.676894 atom=0.171757 charge=0.016594 bond=0.072613 | valid_pairs=15266908
+epoch=30 train_loss=0.933903 validation_loss=0.937337 | train coord=0.674177 atom=0.169933 charge=0.017433 bond=0.072360 | validation coord=0.676672 atom=0.171498 charge=0.016636 bond=0.072531 | valid_pairs=15266908
+epoch=31 train_loss=0.935201 validation_loss=0.937176 | train coord=0.674851 atom=0.170623 charge=0.017254 bond=0.072472 | validation coord=0.676601 atom=0.171458 charge=0.016580 bond=0.072537 | valid_pairs=15266908
