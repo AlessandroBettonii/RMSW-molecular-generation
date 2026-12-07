@@ -1,0 +1,1568 @@
+{
+  "samples_file": "outputs/fisher/fisher_full_L9H256_B32_S93750_seed2_evalseed1000_samples.pt",
+  "eval_report": "outputs/fisher/fisher_full_L9H256_B32_S93750_seed2_evalseed1000_eval.json",
+  "seed": 1000,
+  "num_samples": 2000,
+  "variants": [
+    "mixture_logs",
+    "eq28"
+  ],
+  "evaluation_config": {
+    "rdkit_version": "2025.09.2",
+    "vocabulary_version": "atoms=1,6,7,8,9;charges=-1,0,1;bonds=NO_BOND,SINGLE,DOUBLE,TRIPLE,AROMATIC",
+    "decoder_version": "phase6-v2",
+    "coordinate_scale": 1.723299503326416,
+    "input_coordinate_units": "angstrom",
+    "canonicalization": {
+      "canonical": true,
+      "isomericSmiles": true,
+      "hydrogens": "removed (RemoveHs)",
+      "stereo_from_3d": false
+    },
+    "implicit_hydrogens": "none (SetNoImplicit on every atom; under-valent atoms become radicals)",
+    "sanitization": "Chem.SanitizeMol, default flags, on a separate copy; no repair",
+    "training_reference_split": "train",
+    "descriptor_names": [
+      "molecular_weight",
+      "logp",
+      "tpsa",
+      "h_bond_donors",
+      "h_bond_acceptors",
+      "rotatable_bonds"
+    ],
+    "geometry_checks": {
+      "finite_coordinates": "required",
+      "centering_tolerance_angstrom": 0.001,
+      "min_pair_distance": "recorded, not judged (open item 2)"
+    },
+    "torch_version": "2.9.1",
+    "python_version": "3.13.5"
+  },
+  "provenance": {
+    "checkpoint": "checkpoints/joint/fisher_full_L9H256_B32_S93750_seed2/best.pt",
+    "checkpoint_global_step": 93713,
+    "objective": "joint_coordinate_atom_charge_bond_fisher",
+    "steps": 100,
+    "seed": 1000,
+    "num_samples": 2000,
+    "sampling_variants": {
+      "init": "uniform_sphere",
+      "inference_fields": [
+        "mixture_logs",
+        "eq28"
+      ],
+      "primary": "mixture_logs",
+      "decoder": "argmax",
+      "note": "one checkpoint sampled under each inference field from identical counts, coordinate noise and categorical priors at 100 steps; mixture_logs is the primary sampler (\u00a728.10, chosen 2026-12-06 after run 1's eq28/mixture_logs comparison); the pre-registered \u00a722.5.1 verdict was recorded on eq28 and is not re-judged"
+    },
+    "sampling_streams": {
+      "coordinate": "seed + chunk",
+      "categorical": "seed + 1000000 + chunk",
+      "charge": "seed + 2000000 + chunk",
+      "bond": "seed + 3000000 + chunk",
+      "atom_counts": "seed (training-split empirical prior)"
+    },
+    "training_seed": 2
+  },
+  "gate_g6": {
+    "validity": {
+      "numerator": 96464,
+      "denominator": 96663,
+      "value": 0.9979413012217705
+    },
+    "uncharged_validity": {
+      "numerator": 76141,
+      "denominator": 76155,
+      "value": 0.9998161644015495
+    },
+    "uncharged_closed_shell": {
+      "numerator": 75176,
+      "denominator": 76155,
+      "value": 0.9871446392226381
+    },
+    "threshold": 0.99,
+    "passed": true
+  },
+  "gate_g8": {
+    "mixture_logs": {
+      "charge_aware_atom_stability": 0.8580456570155902,
+      "threshold": 0.95,
+      "label": "plumbing"
+    },
+    "eq28": {
+      "charge_aware_atom_stability": 0.8298440979955457,
+      "threshold": 0.95,
+      "label": "plumbing"
+    }
+  },
+  "reference": {
+    "split": "train",
+    "molecules": 96663,
+    "rates": {
+      "conversion": {
+        "numerator": 96663,
+        "denominator": 96663,
+        "value": 1.0
+      },
+      "validity_conditional": {
+        "numerator": 96464,
+        "denominator": 96663,
+        "value": 0.9979413012217705
+      },
+      "validity": {
+        "numerator": 96464,
+        "denominator": 96663,
+        "value": 0.9979413012217705
+      },
+      "connected_conditional": {
+        "numerator": 96464,
+        "denominator": 96464,
+        "value": 1.0
+      },
+      "valid_and_connected": {
+        "numerator": 96464,
+        "denominator": 96663,
+        "value": 0.9979413012217705
+      },
+      "closed_shell_conditional": {
+        "numerator": 77060,
+        "denominator": 96464,
+        "value": 0.7988472383479848
+      },
+      "valid_closed_shell": {
+        "numerator": 77060,
+        "denominator": 96663,
+        "value": 0.7972026525144057
+      },
+      "valid_connected_closed_shell": {
+        "numerator": 77060,
+        "denominator": 96663,
+        "value": 0.7972026525144057
+      },
+      "uniqueness": {
+        "numerator": 96378,
+        "denominator": 96464,
+        "value": 0.9991084757007795
+      },
+      "valid_and_unique": {
+        "numerator": 96378,
+        "denominator": 96663,
+        "value": 0.9970516123025356
+      },
+      "geometry_pass": {
+        "numerator": 96663,
+        "denominator": 96663,
+        "value": 1.0
+      },
+      "geometry_pass_converted": {
+        "numerator": 96663,
+        "denominator": 96663,
+        "value": 1.0
+      },
+      "novelty": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": "n/a"
+      },
+      "novelty_unique": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": "n/a"
+      },
+      "valid_unique_novel": {
+        "numerator": 0,
+        "denominator": 0,
+        "value": "n/a"
+      },
+      "net_neutral_share": {
+        "numerator": 78395,
+        "denominator": 96663,
+        "value": 0.8110135212025283
+      },
+      "validity_net_neutral": {
+        "numerator": 78379,
+        "denominator": 78395,
+        "value": 0.9997959053511066
+      },
+      "valid_closed_shell_net_neutral": {
+        "numerator": 76858,
+        "denominator": 78395,
+        "value": 0.9803941577906754
+      },
+      "validity_net_charged": {
+        "numerator": 18085,
+        "denominator": 18268,
+        "value": 0.9899824830304358
+      }
+    },
+    "counts": {
+      "attempted": 96663,
+      "converted": 96663,
+      "sanitized": 96464,
+      "connected": 96464,
+      "disconnected_sanitized": 0,
+      "closed_shell": 77060,
+      "unique_valid": 96378,
+      "duplicate_valid": 86
+    },
+    "failures": {
+      "by_stage": {
+        "sanitization": 199
+      },
+      "by_type": {
+        "sanitization": {
+          "KekulizeException": 199
+        }
+      },
+      "kekulization_share": {
+        "numerator": 199,
+        "denominator": 199,
+        "value": 1.0
+      },
+      "valence_share": {
+        "numerator": 0,
+        "denominator": 199,
+        "value": 0.0
+      },
+      "examples": {
+        "schema": [],
+        "sanitization": [
+          {
+            "index": 4049,
+            "type": "KekulizeException",
+            "message": "Can't kekulize mol.  Unkekulized atoms: 1 2 3 4 5 6 7"
+          },
+          {
+            "index": 4094,
+            "type": "KekulizeException",
+            "message": "Can't kekulize mol.  Unkekulized atoms: 3 4 5"
+          },
+          {
+            "index": 14667,
+            "type": "KekulizeException",
+            "message": "Can't kekulize mol.  Unkekulized atoms: 3 4 6"
+          },
+          {
+            "index": 15391,
+            "type": "KekulizeException",
+            "message": "Can't kekulize mol.  Unkekulized atoms: 0 1 2 4 5 6 7"
+          },
+          {
+            "index": 15392,
+            "type": "KekulizeException",
+            "message": "Can't kekulize mol.  Unkekulized atoms: 0 1 2 4 5 6 7"
+          }
+        ]
+      }
+    },
+    "aromatic": {
+      "samples_with_aromatic_bond": {
+        "numerator": 15641,
+        "denominator": 96663,
+        "value": 0.16180958588084376
+      },
+      "aromatic_bonds": 85216,
+      "aromatic_bonds_outside_ring": 0,
+      "validity_with_aromatic_bond": {
+        "numerator": 15442,
+        "denominator": 15641,
+        "value": 0.9872770283229972
+      },
+      "validity_without_aromatic_bond": {
+        "numerator": 81022,
+        "denominator": 81022,
+        "value": 1.0
+      }
+    },
+    "radical_electrons_per_sanitized": {
+      "n": 96464,
+      "mean": 0.2839919555481838,
+      "sd": 0.6606103897741137,
+      "quantiles": {
+        "0.05": 0.0,
+        "0.25": 0.0,
+        "0.5": 0.0,
+        "0.75": 0.0,
+        "0.95": 2.0
+      }
+    },
+    "component_count_sanitized": {
+      "1": 96464
+    },
+    "by_atom_count": {
+      "3": {
+        "attempted": 1,
+        "sanitized": 1
+      },
+      "4": {
+        "attempted": 3,
+        "sanitized": 3
+      },
+      "5": {
+        "attempted": 3,
+        "sanitized": 3
+      },
+      "6": {
+        "attempted": 9,
+        "sanitized": 9
+      },
+      "7": {
+        "attempted": 16,
+        "sanitized": 16
+      },
+      "8": {
+        "attempted": 50,
+        "sanitized": 50
+      },
+      "9": {
+        "attempted": 132,
+        "sanitized": 128
+      },
+      "10": {
+        "attempted": 358,
+        "sanitized": 350
+      },
+      "11": {
+        "attempted": 797,
+        "sanitized": 782
+      },
+      "12": {
+        "attempted": 1624,
+        "sanitized": 1589
+      },
+      "13": {
+        "attempted": 2940,
+        "sanitized": 2887
+      },
+      "14": {
+        "attempted": 5043,
+        "sanitized": 4995
+      },
+      "15": {
+        "attempted": 7590,
+        "sanitized": 7570
+      },
+      "16": {
+        "attempted": 10198,
+        "sanitized": 10189
+      },
+      "17": {
+        "attempted": 12480,
+        "sanitized": 12473
+      },
+      "18": {
+        "attempted": 12845,
+        "sanitized": 12845
+      },
+      "19": {
+        "attempted": 13300,
+        "sanitized": 13300
+      },
+      "20": {
+        "attempted": 9154,
+        "sanitized": 9154
+      },
+      "21": {
+        "attempted": 9784,
+        "sanitized": 9784
+      },
+      "22": {
+        "attempted": 3323,
+        "sanitized": 3323
+      },
+      "23": {
+        "attempted": 4740,
+        "sanitized": 4740
+      },
+      "24": {
+        "attempted": 538,
+        "sanitized": 538
+      },
+      "25": {
+        "attempted": 1397,
+        "sanitized": 1397
+      },
+      "26": {
+        "attempted": 42,
+        "sanitized": 42
+      },
+      "27": {
+        "attempted": 270,
+        "sanitized": 270
+      },
+      "29": {
+        "attempted": 26,
+        "sanitized": 26
+      }
+    },
+    "geometry": {
+      "min_pair_distance": {
+        "n": 96663,
+        "mean": 1.0258995162720743,
+        "sd": 0.05200773672113732,
+        "quantiles": {
+          "0.05": 0.9618327010804774,
+          "0.25": 0.965144283567404,
+          "0.5": 1.0158747994783273,
+          "0.75": 1.0836156469870968,
+          "0.95": 1.091557857795752
+        }
+      },
+      "centering_residual_max": 5.988060034483497e-07
+    },
+    "most_common_smiles": [
+      [
+        "Cc1cc(=O)cc(N)[nH]1",
+        3
+      ],
+      [
+        "Cc1cnccn1",
+        2
+      ],
+      [
+        "Nc1cnccn1",
+        2
+      ],
+      [
+        "Oc1cnccn1",
+        2
+      ],
+      [
+        "C[NH+]=C(N)C(=O)[O-]",
+        2
+      ],
+      [
+        "Cc1cnc(O)cn1",
+        2
+      ],
+      [
+        "N#Cc1ccc(N)o1",
+        2
+      ],
+      [
+        "Nc1ccc(C=O)o1",
+        2
+      ],
+      [
+        "C#Cc1cnccn1",
+        2
+      ],
+      [
+        "CNc1cnccn1",
+        2
+      ]
+    ],
+    "descriptors": {
+      "molecular_weight": {
+        "n": 96464,
+        "mean": 122.73953587866974,
+        "sd": 7.569133240092975,
+        "quantiles": {
+          "0.05": 109.12799999999999,
+          "0.25": 121.18299999999999,
+          "0.5": 125.12699999999997,
+          "0.75": 127.14299999999999,
+          "0.95": 130.147
+        },
+        "coverage_attempted": {
+          "numerator": 96464,
+          "denominator": 96663,
+          "value": 0.9979413012217705
+        },
+        "coverage_sanitized": {
+          "numerator": 96464,
+          "denominator": 96464,
+          "value": 1.0
+        },
+        "wasserstein_1_to_reference": null
+      },
+      "logp": {
+        "n": 96464,
+        "mean": 0.3444087509329905,
+        "sd": 0.9718478222637569,
+        "quantiles": {
+          "0.05": -1.1874269999999993,
+          "0.25": -0.32852000000000003,
+          "0.5": 0.31749999999999967,
+          "0.75": 0.9922,
+          "0.95": 1.9671849999999993
+        },
+        "coverage_attempted": {
+          "numerator": 96464,
+          "denominator": 96663,
+          "value": 0.9979413012217705
+        },
+        "coverage_sanitized": {
+          "numerator": 96464,
+          "denominator": 96464,
+          "value": 1.0
+        },
+        "wasserstein_1_to_reference": null
+      },
+      "tpsa": {
+        "n": 96464,
+        "mean": 36.803176003483166,
+        "sd": 20.39988035102732,
+        "quantiles": {
+          "0.05": 5.900000000000002,
+          "0.25": 21.759999999999998,
+          "0.5": 35.53,
+          "0.75": 49.83,
+          "0.95": 73.06
+        },
+        "coverage_attempted": {
+          "numerator": 96464,
+          "denominator": 96663,
+          "value": 0.9979413012217705
+        },
+        "coverage_sanitized": {
+          "numerator": 96464,
+          "denominator": 96464,
+          "value": 1.0
+        },
+        "wasserstein_1_to_reference": null
+      },
+      "h_bond_donors": {
+        "n": 96464,
+        "mean": 0.7455423785038978,
+        "sd": 0.7986236983476845,
+        "quantiles": {
+          "0.05": 0.0,
+          "0.25": 0.0,
+          "0.5": 1.0,
+          "0.75": 1.0,
+          "0.95": 2.0
+        },
+        "coverage_attempted": {
+          "numerator": 96464,
+          "denominator": 96663,
+          "value": 0.9979413012217705
+        },
+        "coverage_sanitized": {
+          "numerator": 96464,
+          "denominator": 96464,
+          "value": 1.0
+        },
+        "wasserstein_1_to_reference": null
+      },
+      "h_bond_acceptors": {
+        "n": 96464,
+        "mean": 2.102452728479018,
+        "sd": 0.9962686035020765,
+        "quantiles": {
+          "0.05": 1.0,
+          "0.25": 1.0,
+          "0.5": 2.0,
+          "0.75": 3.0,
+          "0.95": 4.0
+        },
+        "coverage_attempted": {
+          "numerator": 96464,
+          "denominator": 96663,
+          "value": 0.9979413012217705
+        },
+        "coverage_sanitized": {
+          "numerator": 96464,
+          "denominator": 96464,
+          "value": 1.0
+        },
+        "wasserstein_1_to_reference": null
+      },
+      "rotatable_bonds": {
+        "n": 96464,
+        "mean": 0.9542005307679549,
+        "sd": 1.1099794329213866,
+        "quantiles": {
+          "0.05": 0.0,
+          "0.25": 0.0,
+          "0.5": 1.0,
+          "0.75": 2.0,
+          "0.95": 3.0
+        },
+        "coverage_attempted": {
+          "numerator": 96464,
+          "denominator": 96663,
+          "value": 0.9979413012217705
+        },
+        "coverage_sanitized": {
+          "numerator": 96464,
+          "denominator": 96464,
+          "value": 1.0
+        },
+        "wasserstein_1_to_reference": null
+      }
+    }
+  },
+  "generated": {
+    "mixture_logs": {
+      "rates": {
+        "conversion": {
+          "numerator": 2000,
+          "denominator": 2000,
+          "value": 1.0
+        },
+        "validity_conditional": {
+          "numerator": 1081,
+          "denominator": 2000,
+          "value": 0.5405
+        },
+        "validity": {
+          "numerator": 1081,
+          "denominator": 2000,
+          "value": 0.5405
+        },
+        "connected_conditional": {
+          "numerator": 819,
+          "denominator": 1081,
+          "value": 0.757631822386679
+        },
+        "valid_and_connected": {
+          "numerator": 819,
+          "denominator": 2000,
+          "value": 0.4095
+        },
+        "closed_shell_conditional": {
+          "numerator": 226,
+          "denominator": 1081,
+          "value": 0.20906567992599445
+        },
+        "valid_closed_shell": {
+          "numerator": 226,
+          "denominator": 2000,
+          "value": 0.113
+        },
+        "valid_connected_closed_shell": {
+          "numerator": 204,
+          "denominator": 2000,
+          "value": 0.102
+        },
+        "uniqueness": {
+          "numerator": 1081,
+          "denominator": 1081,
+          "value": 1.0
+        },
+        "valid_and_unique": {
+          "numerator": 1081,
+          "denominator": 2000,
+          "value": 0.5405
+        },
+        "geometry_pass": {
+          "numerator": 2000,
+          "denominator": 2000,
+          "value": 1.0
+        },
+        "geometry_pass_converted": {
+          "numerator": 2000,
+          "denominator": 2000,
+          "value": 1.0
+        },
+        "novelty": {
+          "numerator": 1015,
+          "denominator": 1081,
+          "value": 0.938945420906568
+        },
+        "novelty_unique": {
+          "numerator": 1015,
+          "denominator": 1081,
+          "value": 0.938945420906568
+        },
+        "valid_unique_novel": {
+          "numerator": 1015,
+          "denominator": 2000,
+          "value": 0.5075
+        },
+        "net_neutral_share": {
+          "numerator": 1503,
+          "denominator": 2000,
+          "value": 0.7515
+        },
+        "validity_net_neutral": {
+          "numerator": 799,
+          "denominator": 1503,
+          "value": 0.5316034597471723
+        },
+        "valid_closed_shell_net_neutral": {
+          "numerator": 209,
+          "denominator": 1503,
+          "value": 0.13905522288755823
+        },
+        "validity_net_charged": {
+          "numerator": 282,
+          "denominator": 497,
+          "value": 0.5674044265593562
+        }
+      },
+      "counts": {
+        "attempted": 2000,
+        "converted": 2000,
+        "sanitized": 1081,
+        "connected": 819,
+        "disconnected_sanitized": 262,
+        "closed_shell": 226,
+        "unique_valid": 1081,
+        "duplicate_valid": 0,
+        "novel_valid_sample_instances": 1015,
+        "novel_unique_valid": 1015,
+        "novel_disconnected_instances": 262
+      },
+      "failures": {
+        "by_stage": {
+          "sanitization": 919
+        },
+        "by_type": {
+          "sanitization": {
+            "AtomValenceException": 639,
+            "AtomKekulizeException": 145,
+            "KekulizeException": 135
+          }
+        },
+        "kekulization_share": {
+          "numerator": 280,
+          "denominator": 919,
+          "value": 0.30467899891186073
+        },
+        "valence_share": {
+          "numerator": 639,
+          "denominator": 919,
+          "value": 0.6953210010881393
+        },
+        "examples": {
+          "schema": [],
+          "sanitization": [
+            {
+              "index": 3,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 6 C, 5, is greater than permitted"
+            },
+            {
+              "index": 5,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 15 C, 5, is greater than permitted"
+            },
+            {
+              "index": 7,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 15 C, 5, is greater than permitted"
+            },
+            {
+              "index": 8,
+              "type": "AtomKekulizeException",
+              "message": "non-ring atom 0 marked aromatic"
+            },
+            {
+              "index": 9,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 16 O, 3, is greater than permitted"
+            }
+          ]
+        }
+      },
+      "aromatic": {
+        "samples_with_aromatic_bond": {
+          "numerator": 469,
+          "denominator": 2000,
+          "value": 0.2345
+        },
+        "aromatic_bonds": 1529,
+        "aromatic_bonds_outside_ring": 521,
+        "validity_with_aromatic_bond": {
+          "numerator": 58,
+          "denominator": 469,
+          "value": 0.12366737739872068
+        },
+        "validity_without_aromatic_bond": {
+          "numerator": 1023,
+          "denominator": 1531,
+          "value": 0.6681907250163291
+        }
+      },
+      "radical_electrons_per_sanitized": {
+        "n": 1081,
+        "mean": 1.8464384828862164,
+        "sd": 1.5807021377525474,
+        "quantiles": {
+          "0.05": 0.0,
+          "0.25": 1.0,
+          "0.5": 2.0,
+          "0.75": 3.0,
+          "0.95": 5.0
+        }
+      },
+      "component_count_sanitized": {
+        "1": 819,
+        "2": 229,
+        "3": 30,
+        "4": 3
+      },
+      "by_atom_count": {
+        "8": {
+          "attempted": 3,
+          "sanitized": 0
+        },
+        "9": {
+          "attempted": 2,
+          "sanitized": 0
+        },
+        "10": {
+          "attempted": 10,
+          "sanitized": 1
+        },
+        "11": {
+          "attempted": 23,
+          "sanitized": 9
+        },
+        "12": {
+          "attempted": 33,
+          "sanitized": 4
+        },
+        "13": {
+          "attempted": 68,
+          "sanitized": 23
+        },
+        "14": {
+          "attempted": 111,
+          "sanitized": 40
+        },
+        "15": {
+          "attempted": 143,
+          "sanitized": 68
+        },
+        "16": {
+          "attempted": 223,
+          "sanitized": 112
+        },
+        "17": {
+          "attempted": 254,
+          "sanitized": 130
+        },
+        "18": {
+          "attempted": 256,
+          "sanitized": 147
+        },
+        "19": {
+          "attempted": 271,
+          "sanitized": 159
+        },
+        "20": {
+          "attempted": 187,
+          "sanitized": 123
+        },
+        "21": {
+          "attempted": 218,
+          "sanitized": 136
+        },
+        "22": {
+          "attempted": 60,
+          "sanitized": 40
+        },
+        "23": {
+          "attempted": 95,
+          "sanitized": 62
+        },
+        "24": {
+          "attempted": 11,
+          "sanitized": 7
+        },
+        "25": {
+          "attempted": 24,
+          "sanitized": 15
+        },
+        "26": {
+          "attempted": 2,
+          "sanitized": 0
+        },
+        "27": {
+          "attempted": 5,
+          "sanitized": 5
+        },
+        "29": {
+          "attempted": 1,
+          "sanitized": 0
+        }
+      },
+      "geometry": {
+        "min_pair_distance": {
+          "n": 2000,
+          "mean": 0.9876343277796372,
+          "sd": 0.10167513471970373,
+          "quantiles": {
+            "0.05": 0.8840646685301711,
+            "0.25": 0.9582336031102475,
+            "0.5": 0.9937707539079271,
+            "0.75": 1.0484610714426326,
+            "0.95": 1.0822643619670365
+          }
+        },
+        "centering_residual_max": 7.467328874785843e-08
+      },
+      "most_common_smiles": [
+        [
+          "NC12[NH+]C1C2=CC1CN1",
+          1
+        ],
+        [
+          "[CH2]C1C=C(C)C(C=O)=C1",
+          1
+        ],
+        [
+          "N#CC([NH])([CH][NH-])C[NH-].[O]",
+          1
+        ],
+        [
+          "CC1NC12C=CC2(C)O.[H]",
+          1
+        ],
+        [
+          "[H].[NH-][C]1NC2[C]C(CC1=O)O2",
+          1
+        ],
+        [
+          "OC12[CH-][C]3C[N+]3C1C2",
+          1
+        ],
+        [
+          "C[C]1N=CC(C)N1",
+          1
+        ],
+        [
+          "CC(=[N])C1(C)[CH]OCC1",
+          1
+        ],
+        [
+          "[CH2]C1C[C]2O[N+]3CC2C13",
+          1
+        ],
+        [
+          "COC1C2O[C]C[N+]12",
+          1
+        ]
+      ],
+      "descriptors": {
+        "molecular_weight": {
+          "n": 1081,
+          "mean": 123.701532839963,
+          "sd": 9.033751497551965,
+          "quantiles": {
+            "0.05": 109.08799999999998,
+            "0.25": 121.143,
+            "0.5": 124.22699999999998,
+            "0.75": 128.13099999999997,
+            "0.95": 139.134
+          },
+          "coverage_attempted": {
+            "numerator": 1081,
+            "denominator": 2000,
+            "value": 0.5405
+          },
+          "coverage_sanitized": {
+            "numerator": 1081,
+            "denominator": 1081,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 1.4446762622060767
+        },
+        "logp": {
+          "n": 1081,
+          "mean": 0.3675139870490287,
+          "sd": 1.0415852787392896,
+          "quantiles": {
+            "0.05": -1.3908000000000003,
+            "0.25": -0.30003,
+            "0.5": 0.41789000000000015,
+            "0.75": 1.0902699999999999,
+            "0.95": 2.01069
+          },
+          "coverage_attempted": {
+            "numerator": 1081,
+            "denominator": 2000,
+            "value": 0.5405
+          },
+          "coverage_sanitized": {
+            "numerator": 1081,
+            "denominator": 1081,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.09279282337410101
+        },
+        "tpsa": {
+          "n": 1081,
+          "mean": 34.75304347826087,
+          "sd": 19.995468868363666,
+          "quantiles": {
+            "0.05": 5.900000000000002,
+            "0.25": 20.23,
+            "0.5": 32.76,
+            "0.75": 47.13,
+            "0.95": 71.3
+          },
+          "coverage_attempted": {
+            "numerator": 1081,
+            "denominator": 2000,
+            "value": 0.5405
+          },
+          "coverage_sanitized": {
+            "numerator": 1081,
+            "denominator": 1081,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 2.1575483949647296
+        },
+        "h_bond_donors": {
+          "n": 1081,
+          "mean": 0.6873265494912119,
+          "sd": 0.7699906046372625,
+          "quantiles": {
+            "0.05": 0.0,
+            "0.25": 0.0,
+            "0.5": 1.0,
+            "0.75": 1.0,
+            "0.95": 2.0
+          },
+          "coverage_attempted": {
+            "numerator": 1081,
+            "denominator": 2000,
+            "value": 0.5405
+          },
+          "coverage_sanitized": {
+            "numerator": 1081,
+            "denominator": 1081,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.058215829012686016
+        },
+        "h_bond_acceptors": {
+          "n": 1081,
+          "mean": 1.7909343200740055,
+          "sd": 0.9740860656403754,
+          "quantiles": {
+            "0.05": 0.0,
+            "0.25": 1.0,
+            "0.5": 2.0,
+            "0.75": 2.0,
+            "0.95": 3.0
+          },
+          "coverage_attempted": {
+            "numerator": 1081,
+            "denominator": 2000,
+            "value": 0.5405
+          },
+          "coverage_sanitized": {
+            "numerator": 1081,
+            "denominator": 1081,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.31151840840501244
+        },
+        "rotatable_bonds": {
+          "n": 1081,
+          "mean": 1.1433857539315448,
+          "sd": 1.2415548824180591,
+          "quantiles": {
+            "0.05": 0.0,
+            "0.25": 0.0,
+            "0.5": 1.0,
+            "0.75": 2.0,
+            "0.95": 4.0
+          },
+          "coverage_attempted": {
+            "numerator": 1081,
+            "denominator": 2000,
+            "value": 0.5405
+          },
+          "coverage_sanitized": {
+            "numerator": 1081,
+            "denominator": 1081,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.18918522316359
+        }
+      },
+      "seconds": 1.3780481298454106
+    },
+    "eq28": {
+      "rates": {
+        "conversion": {
+          "numerator": 2000,
+          "denominator": 2000,
+          "value": 1.0
+        },
+        "validity_conditional": {
+          "numerator": 852,
+          "denominator": 2000,
+          "value": 0.426
+        },
+        "validity": {
+          "numerator": 852,
+          "denominator": 2000,
+          "value": 0.426
+        },
+        "connected_conditional": {
+          "numerator": 722,
+          "denominator": 852,
+          "value": 0.8474178403755869
+        },
+        "valid_and_connected": {
+          "numerator": 722,
+          "denominator": 2000,
+          "value": 0.361
+        },
+        "closed_shell_conditional": {
+          "numerator": 171,
+          "denominator": 852,
+          "value": 0.2007042253521127
+        },
+        "valid_closed_shell": {
+          "numerator": 171,
+          "denominator": 2000,
+          "value": 0.0855
+        },
+        "valid_connected_closed_shell": {
+          "numerator": 162,
+          "denominator": 2000,
+          "value": 0.081
+        },
+        "uniqueness": {
+          "numerator": 852,
+          "denominator": 852,
+          "value": 1.0
+        },
+        "valid_and_unique": {
+          "numerator": 852,
+          "denominator": 2000,
+          "value": 0.426
+        },
+        "geometry_pass": {
+          "numerator": 2000,
+          "denominator": 2000,
+          "value": 1.0
+        },
+        "geometry_pass_converted": {
+          "numerator": 2000,
+          "denominator": 2000,
+          "value": 1.0
+        },
+        "novelty": {
+          "numerator": 827,
+          "denominator": 852,
+          "value": 0.9706572769953051
+        },
+        "novelty_unique": {
+          "numerator": 827,
+          "denominator": 852,
+          "value": 0.9706572769953051
+        },
+        "valid_unique_novel": {
+          "numerator": 827,
+          "denominator": 2000,
+          "value": 0.4135
+        },
+        "net_neutral_share": {
+          "numerator": 1097,
+          "denominator": 2000,
+          "value": 0.5485
+        },
+        "validity_net_neutral": {
+          "numerator": 478,
+          "denominator": 1097,
+          "value": 0.4357338195077484
+        },
+        "valid_closed_shell_net_neutral": {
+          "numerator": 127,
+          "denominator": 1097,
+          "value": 0.11577028258887875
+        },
+        "validity_net_charged": {
+          "numerator": 374,
+          "denominator": 903,
+          "value": 0.4141749723145072
+        }
+      },
+      "counts": {
+        "attempted": 2000,
+        "converted": 2000,
+        "sanitized": 852,
+        "connected": 722,
+        "disconnected_sanitized": 130,
+        "closed_shell": 171,
+        "unique_valid": 852,
+        "duplicate_valid": 0,
+        "novel_valid_sample_instances": 827,
+        "novel_unique_valid": 827,
+        "novel_disconnected_instances": 130
+      },
+      "failures": {
+        "by_stage": {
+          "sanitization": 1148
+        },
+        "by_type": {
+          "sanitization": {
+            "AtomValenceException": 888,
+            "KekulizeException": 175,
+            "AtomKekulizeException": 85
+          }
+        },
+        "kekulization_share": {
+          "numerator": 260,
+          "denominator": 1148,
+          "value": 0.2264808362369338
+        },
+        "valence_share": {
+          "numerator": 888,
+          "denominator": 1148,
+          "value": 0.7735191637630662
+        },
+        "examples": {
+          "schema": [],
+          "sanitization": [
+            {
+              "index": 1,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 9 C, 5, is greater than permitted"
+            },
+            {
+              "index": 3,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 1 C, 5, is greater than permitted"
+            },
+            {
+              "index": 5,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 15 C, 5, is greater than permitted"
+            },
+            {
+              "index": 9,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 6 H, 3, is greater than permitted"
+            },
+            {
+              "index": 10,
+              "type": "AtomValenceException",
+              "message": "Explicit valence for atom # 11 O, 3, is greater than permitted"
+            }
+          ]
+        }
+      },
+      "aromatic": {
+        "samples_with_aromatic_bond": {
+          "numerator": 547,
+          "denominator": 2000,
+          "value": 0.2735
+        },
+        "aromatic_bonds": 1915,
+        "aromatic_bonds_outside_ring": 414,
+        "validity_with_aromatic_bond": {
+          "numerator": 61,
+          "denominator": 547,
+          "value": 0.11151736745886655
+        },
+        "validity_without_aromatic_bond": {
+          "numerator": 791,
+          "denominator": 1453,
+          "value": 0.5443909153475568
+        }
+      },
+      "radical_electrons_per_sanitized": {
+        "n": 852,
+        "mean": 1.8169014084507042,
+        "sd": 1.5088600921150153,
+        "quantiles": {
+          "0.05": 0.0,
+          "0.25": 1.0,
+          "0.5": 2.0,
+          "0.75": 3.0,
+          "0.95": 5.0
+        }
+      },
+      "component_count_sanitized": {
+        "1": 722,
+        "2": 120,
+        "3": 8,
+        "4": 2
+      },
+      "by_atom_count": {
+        "8": {
+          "attempted": 3,
+          "sanitized": 0
+        },
+        "9": {
+          "attempted": 2,
+          "sanitized": 0
+        },
+        "10": {
+          "attempted": 10,
+          "sanitized": 2
+        },
+        "11": {
+          "attempted": 23,
+          "sanitized": 2
+        },
+        "12": {
+          "attempted": 33,
+          "sanitized": 5
+        },
+        "13": {
+          "attempted": 68,
+          "sanitized": 11
+        },
+        "14": {
+          "attempted": 111,
+          "sanitized": 24
+        },
+        "15": {
+          "attempted": 143,
+          "sanitized": 44
+        },
+        "16": {
+          "attempted": 223,
+          "sanitized": 83
+        },
+        "17": {
+          "attempted": 254,
+          "sanitized": 107
+        },
+        "18": {
+          "attempted": 256,
+          "sanitized": 116
+        },
+        "19": {
+          "attempted": 271,
+          "sanitized": 135
+        },
+        "20": {
+          "attempted": 187,
+          "sanitized": 104
+        },
+        "21": {
+          "attempted": 218,
+          "sanitized": 114
+        },
+        "22": {
+          "attempted": 60,
+          "sanitized": 27
+        },
+        "23": {
+          "attempted": 95,
+          "sanitized": 53
+        },
+        "24": {
+          "attempted": 11,
+          "sanitized": 7
+        },
+        "25": {
+          "attempted": 24,
+          "sanitized": 13
+        },
+        "26": {
+          "attempted": 2,
+          "sanitized": 0
+        },
+        "27": {
+          "attempted": 5,
+          "sanitized": 5
+        },
+        "29": {
+          "attempted": 1,
+          "sanitized": 0
+        }
+      },
+      "geometry": {
+        "min_pair_distance": {
+          "n": 2000,
+          "mean": 0.9873413681770523,
+          "sd": 0.08963501506769553,
+          "quantiles": {
+            "0.05": 0.8727832536735536,
+            "0.25": 0.9585384455968471,
+            "0.5": 0.9941093667968346,
+            "0.75": 1.0385352733991469,
+            "0.95": 1.0778737423149005
+          }
+        },
+        "centering_residual_max": 7.063520648270153e-08
+      },
+      "most_common_smiles": [
+        [
+          "C=C(N)C12[CH]C([NH+]N1)[NH+]2",
+          1
+        ],
+        [
+          "N#CC([NH])([CH][NH-])C[NH+][O]",
+          1
+        ],
+        [
+          "OC12CC(C1)C13CC1[CH]C23",
+          1
+        ],
+        [
+          "[H].[NH-][C]1C2CO[C]2C1(O)C=O",
+          1
+        ],
+        [
+          "C[N+][C+][N+]C1[CH-][N]C1C",
+          1
+        ],
+        [
+          "CC1(O)[C+]2C(=O)C[CH+][N]C21",
+          1
+        ],
+        [
+          "C[N+][C+]1CC12[N+][C-]NO2",
+          1
+        ],
+        [
+          "[CH+]C1(C(C)=[N])CCOC1.[H]",
+          1
+        ],
+        [
+          "[CH2-][C]1C2C3C4CN3ON4C12",
+          1
+        ],
+        [
+          "CC[C]([NH-])[NH+]C(C)C.[OH]",
+          1
+        ]
+      ],
+      "descriptors": {
+        "molecular_weight": {
+          "n": 852,
+          "mean": 128.66546948356805,
+          "sd": 8.251136440490164,
+          "quantiles": {
+            "0.05": 119.16699999999999,
+            "0.25": 123.15799999999997,
+            "0.5": 126.19899999999998,
+            "0.75": 135.18999999999997,
+            "0.95": 141.18999999999997
+          },
+          "coverage_attempted": {
+            "numerator": 852,
+            "denominator": 2000,
+            "value": 0.426
+          },
+          "coverage_sanitized": {
+            "numerator": 852,
+            "denominator": 852,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 5.925933604898297
+        },
+        "logp": {
+          "n": 852,
+          "mean": 0.12526886150234745,
+          "sd": 1.1424772627075581,
+          "quantiles": {
+            "0.05": -1.7948794999999995,
+            "0.25": -0.6058250000000001,
+            "0.5": 0.11324499999999979,
+            "0.75": 0.9709224999999999,
+            "0.95": 1.9534239999999985
+          },
+          "coverage_attempted": {
+            "numerator": 852,
+            "denominator": 2000,
+            "value": 0.426
+          },
+          "coverage_sanitized": {
+            "numerator": 852,
+            "denominator": 852,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.2196967103974959
+        },
+        "tpsa": {
+          "n": 852,
+          "mean": 35.48193661971831,
+          "sd": 19.485080890932377,
+          "quantiles": {
+            "0.05": 5.900000000000002,
+            "0.25": 20.23,
+            "0.5": 35.085,
+            "0.75": 47.72,
+            "0.95": 69.9
+          },
+          "coverage_attempted": {
+            "numerator": 852,
+            "denominator": 2000,
+            "value": 0.426
+          },
+          "coverage_sanitized": {
+            "numerator": 852,
+            "denominator": 852,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 1.4915541145223736
+        },
+        "h_bond_donors": {
+          "n": 852,
+          "mean": 0.7206572769953051,
+          "sd": 0.7692049032770651,
+          "quantiles": {
+            "0.05": 0.0,
+            "0.25": 0.0,
+            "0.5": 1.0,
+            "0.75": 1.0,
+            "0.95": 2.0
+          },
+          "coverage_attempted": {
+            "numerator": 852,
+            "denominator": 2000,
+            "value": 0.426
+          },
+          "coverage_sanitized": {
+            "numerator": 852,
+            "denominator": 852,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.03088923878873384
+        },
+        "h_bond_acceptors": {
+          "n": 852,
+          "mean": 1.8485915492957747,
+          "sd": 0.9990996592403528,
+          "quantiles": {
+            "0.05": 0.0,
+            "0.25": 1.0,
+            "0.5": 2.0,
+            "0.75": 3.0,
+            "0.95": 3.0
+          },
+          "coverage_attempted": {
+            "numerator": 852,
+            "denominator": 2000,
+            "value": 0.426
+          },
+          "coverage_sanitized": {
+            "numerator": 852,
+            "denominator": 852,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.25386117918324336
+        },
+        "rotatable_bonds": {
+          "n": 852,
+          "mean": 0.9671361502347418,
+          "sd": 1.2056856162275933,
+          "quantiles": {
+            "0.05": 0.0,
+            "0.25": 0.0,
+            "0.5": 1.0,
+            "0.75": 2.0,
+            "0.95": 3.0
+          },
+          "coverage_attempted": {
+            "numerator": 852,
+            "denominator": 2000,
+            "value": 0.426
+          },
+          "coverage_sanitized": {
+            "numerator": 852,
+            "denominator": 852,
+            "value": 1.0
+          },
+          "wasserstein_1_to_reference": 0.06992941782947354
+        }
+      },
+      "seconds": 1.2830079381819814
+    }
+  }
+}
