@@ -10,17 +10,28 @@
 #                            for Fisher. Spaced by 1000 because chunk k of eval seed s is seeded
 #                            s+k: seeds 0 and 1 would share noise streams.
 #
+#   RDKit (Phase 6)          after the 18 evals, one jobs/molecule_eval.slurm job decodes each of
+#                            the 18 samples files once (every variant in it) with RDKit. It waits
+#                            for all 18 with afterany, so one failed eval does not cancel it: the
+#                            missing file is skipped and reported.
+#
 # Usage (from the project root, on the cluster):
 #   jobs/submit_seed_sweep.sh train    submit the 4 training jobs (Gumbel and Fisher, seeds 1, 2)
-#   jobs/submit_seed_sweep.sh eval     submit the 18 evals (6 checkpoints x 3 eval seeds);
-#                                      needs all 6 best.pt to exist
-#   jobs/submit_seed_sweep.sh all      train, then each seed's evals queued behind its training
+#   jobs/submit_seed_sweep.sh eval     submit the 18 evals (6 checkpoints x 3 eval seeds) and the
+#                                      RDKit job behind them; needs all 6 best.pt to exist
+#   jobs/submit_seed_sweep.sh all      train, then each seed's evals queued behind its training,
+#                                      then the RDKit job behind all 18 evals
+#   jobs/submit_seed_sweep.sh rdkit    only the RDKit job, on samples files that already exist
+#   jobs/submit_seed_sweep.sh rdkit JOBID [JOBID ...]
+#                                      only the RDKit job, queued behind eval jobs already submitted
+#                                      (afterany), e.g. the ids from: squeue -u $USER -h -o %i
 #   DRY_RUN=1 jobs/submit_seed_sweep.sh all    print the sbatch commands only
 #
 # Naming. Checkpoints: checkpoints/joint/{,fisher_}full_L9H256_B32_S93750_seed<N>/. Training logs:
 # logs/<name>.log (written by the job) and logs/{joint,fisher}_full_seed<N>_<jobid>.{out,err}.
 # Eval reports: outputs/{phase5,fisher}/<name>_evalseed<E>_{eval.json,samples.pt}; eval stdout:
-# logs/{joint,fisher}_eval_<name>_evalseed<E>_<jobid>.{out,err}.
+# logs/{joint,fisher}_eval_<name>_evalseed<E>_<jobid>.{out,err}. RDKit reports:
+# outputs/phase6/<name>_evalseed<E>_molecules.json; stdout logs/molecule_eval_seed_sweep_<jobid>.out.
 # Seed 0 keeps its existing directories; this script adds symlinks <name>_seed0 -> <old name>, so
 # nothing is moved or renamed.
 
@@ -49,6 +60,33 @@ submit_training() {
     done
 }
 
+samples_files() {  # the 18 samples paths the evals write, in submission order
+    for s in "${ALL_TRAIN_SEEDS[@]}"; do
+        for e in "${EVAL_SEEDS[@]}"; do
+            echo "outputs/phase5/${BASE}_seed${s}_evalseed${e}_samples.pt"
+            echo "outputs/fisher/fisher_${BASE}_seed${s}_evalseed${e}_samples.pt"
+        done
+    done
+}
+
+submit_rdkit() {  # $@ = eval job ids to wait for (none: the samples files must already exist)
+    files=()
+    while IFS= read -r f; do files+=("$f"); done < <(samples_files)
+    dep=()
+    if [ "$#" -gt 0 ]; then
+        dep=(--dependency="afterany:$(IFS=:; echo "$*")")
+    elif [ "${DRY_RUN:-0}" != 1 ]; then
+        present=0
+        for f in "${files[@]}"; do [ -f "$f" ] && present=$((present + 1)); done
+        echo "$present of ${#files[@]} samples files exist; missing ones are skipped by the job"
+        [ "$present" -gt 0 ] || { echo "ERROR: no samples file exists yet; run '$0 eval' first" >&2; exit 1; }
+    fi
+    id=$(submit --job-name=molecule_eval_seed_sweep ${dep[@]+"${dep[@]}"} \
+        --output="logs/molecule_eval_seed_sweep_%j.out" --error="logs/molecule_eval_seed_sweep_%j.err" \
+        jobs/molecule_eval.slurm "${files[@]}")
+    echo "RDKit evaluation of ${#files[@]} samples files: job $id${dep[0]:+ (${dep[0]#--dependency=})}"
+}
+
 submit_evals() {  # $1 = "chained" to queue each seed's evals behind its training
     # Seed 0 is the existing pair: give it the seeded names without moving anything.
     for pair in "${BASE}:${BASE}_seed0" "fisher_${BASE}:fisher_${BASE}_seed0"; do
@@ -75,15 +113,18 @@ submit_evals() {  # $1 = "chained" to queue each seed's evals behind its trainin
                     --error="logs/${tag}_eval_${name}_evalseed${e}_%j.err" \
                     --export=ALL,EVAL_SEED="$e" "$script" "$ckpt")
                 echo "eval $arm train-seed $s eval-seed $e: job $id"
+                EVAL_JOBS+=("$id")
             done
         done
     done
+    submit_rdkit "${EVAL_JOBS[@]}"
 }
 
-GJOB=(); FJOB=()
+GJOB=(); FJOB=(); EVAL_JOBS=()
 case "$MODE" in
     train) submit_training ;;
     eval)  submit_evals ;;
     all)   submit_training; submit_evals chained ;;
-    *) echo "usage: $0 train|eval|all   (DRY_RUN=1 to print only)" >&2; exit 2 ;;
+    rdkit) shift; submit_rdkit "$@" ;;
+    *) echo "usage: $0 train|eval|all|rdkit [JOBID ...]   (DRY_RUN=1 to print only)" >&2; exit 2 ;;
 esac
