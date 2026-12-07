@@ -47,6 +47,8 @@ lightning_logs/
 wandb/
 mlruns/
 tensorboard/
+!checkpoints/release/
+!checkpoints/release/*.pt
 
 # ==============================
 # Jupyter
@@ -61,16 +63,13 @@ tensorboard/
 !.env.example
 
 # ==============================
-# MarkDowns
+# Claude Environment
 # ==============================
-/md/MODEL_INTERFACE_SPEC.md
-/md/NEXT_STEPS_FOR_MODEL_IMPLEMENTATION.md
 /CLAUDE.md
+.claude/
 
 # ==============================
 # Reference papers
 # ==============================
 /PDF papers/
 
-!checkpoints/release/
-!checkpoints/release/*.pt
